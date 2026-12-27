@@ -36,13 +36,17 @@ jobs:
       - name: Install protocol check runner
         run: apt-get update && apt-get install -y --no-install-recommends python3
       - name: Pure controller, network and lease tests
-        run: swift test --xunit-output swift-results.xml
+        shell: bash
+        run: swift test 2>&1 | tee swift-results.log
       - name: Require native agent regression coverage
-        run: >-
-          python3 scripts/check_agent_tests.py swift-results.xml
-          testAllCodingAgentLaunchersRequireTrafficAfterBaseline
-          testInterpreterEntryPointsSelectOnlyAgentPIDs
-          testPendingAgentCheckIsVisibleWithoutReportingAnActiveAgent
-          testAgentRowRequiresAnActiveObservationOutsideForceMode
+        run: |
+          for test in \
+            PlatformTests.testAllCodingAgentLaunchersRequireTrafficAfterBaseline \
+            PlatformTests.testInterpreterEntryPointsSelectOnlyAgentPIDs \
+            CoreTests.testPendingAgentCheckIsVisibleWithoutReportingAnActiveAgent \
+            GUIRoutingTests.testAgentRowRequiresAnActiveObservationOutsideForceMode
+          do
+            grep -F "Test Case '$test' passed" swift-results.log || exit 1
+          done
       - name: MCP protocol and stdio lifecycle checks
         run: python3 scripts/check_mcp.py --binary .build/debug/nightr-native
