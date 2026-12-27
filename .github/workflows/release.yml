@@ -47,7 +47,8 @@ jobs:
               'schemaVersion': 1, 'status': 'not_started', 'commit': os.environ['GITHUB_SHA'],
               'runID': os.environ['GITHUB_RUN_ID'],
               'reason': 'Build or earlier validation has not completed; see bounded Actions job logs.',
-              'untested': ['helper/login authorization', 'version-changing update', 'reboot recovery']
+              'locationSigning': 'untested', 'locationPrompt': 'untested',
+              'untested': ['guided setup Location prompt and Continue', 'helper/login authorization', 'version-changing update', 'reboot recovery']
           }, indent=2) + '\n')
           PY
       - name: Verify candidate version and genuine signing configuration

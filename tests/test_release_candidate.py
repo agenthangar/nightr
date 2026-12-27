@@ -134,6 +134,8 @@ def test_acceptance_installs_real_package_twice_and_keeps_failure_state(tmp_path
             assert kwargs['allowed'] == (0, 1)
             events.append('check app is closed')
             return SimpleNamespace(returncode=0 if failure == 'unexpectedLaunch' else 1)
+        if command[0] == sys.executable:
+            assert '--current-candidate' in command
         events.append('install' if command[0] == '/usr/bin/sudo' else 'verify release')
         if command[0] == '/usr/bin/sudo':
             assert command == ['/usr/bin/sudo', '-n', '/usr/sbin/installer', '-verboseR', '-dumplog', '-pkg', tmp_path / 'Nightr.pkg', '-target', '/']
@@ -159,6 +161,7 @@ def test_acceptance_installs_real_package_twice_and_keeps_failure_state(tmp_path
         acceptance.accept(args, report)
         assert report['freshInstall'] == report['samePackageReinstall'] == 'passed'
         assert report['status'] == 'passed_limited_acceptance'
+        assert report['locationSigning'] == 'passed'
         assert report['desktopAppStatus'] == 'closed after command-line installation'
         assert events.count('check app is closed') == 2
     assert events[:5] == ['gate', 'fresh check', 'verify release', 'mount', 'verify package']

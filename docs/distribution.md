@@ -290,6 +290,12 @@ authorization, a **version-changing update**, and reboot recovery remain
 **untested** by this candidate workflow and are still required before public
 release. Unit tests and successful candidate checks do not satisfy those gates.
 
+For current candidates, the verifier checks Location purpose strings and the effective
+app entitlement in the mounted DMG and expanded PKG. The installer receipt records
+`locationSigning` and `locationPrompt` separately. Use the [signed prompt
+procedure](desktop-integrations.md#verify-a-location-fix) for runtime acceptance.
+Historical upgrade and rollback baselines retain their original signing requirements.
+
 The always-run artifact step retains only `dist`'s DMG, generated manifest/cask
 and `installer-acceptance.json`, named with version, dispatch SHA and run ID, for
 14 days. An initialized report records `not_started` if build or earlier checks

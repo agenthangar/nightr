@@ -21,7 +21,7 @@ import nightr_install as installer
 ROOT = Path(__file__).resolve().parent.parent
 LINK = Path('/usr/local/bin/nightr')
 STATE = installer.GLOBAL_LOCK.parent
-UNTESTED = ['graphical Installer launch', 'helper/login authorization', 'version-changing update', 'reboot recovery',
+UNTESTED = ['graphical Installer launch', 'guided setup Location prompt and Continue', 'helper/login authorization', 'version-changing update', 'reboot recovery',
             'setup --check (production sampling deferred; no helper readiness asserted)']
 
 
@@ -135,9 +135,10 @@ def accept(args, report):
     require_disposable(args.disposable_github_runner)
     require_fresh()
     report['preflight'] = 'passed; no existing Nightr state'
-    run([sys.executable, ROOT / 'scripts/verify_release.py', '--dmg', args.dmg,
+    run([sys.executable, ROOT / 'scripts/verify_release.py', '--current-candidate', '--dmg', args.dmg,
          '--team-id', args.team_id, '--version', args.version], timeout=600)
     report['artifactVerification'] = 'passed'
+    report['locationSigning'] = 'passed'
     with tempfile.TemporaryDirectory(prefix='nightr-acceptance-') as temporary:
         with installer.mounted_dmg(args.dmg, Path(temporary)) as mount:
             package = mount / 'Nightr.pkg'
@@ -172,6 +173,7 @@ def main(argv=None):
         parser.error('A stable version and genuine Developer ID team are required')
     report = {'schemaVersion': 1, 'status': 'failed', 'version': args.version,
               'commit': os.environ.get('GITHUB_SHA'), 'runID': os.environ.get('GITHUB_RUN_ID'),
+              'locationSigning': 'untested', 'locationPrompt': 'untested',
               'freshInstall': 'untested', 'samePackageReinstall': 'untested', 'untested': UNTESTED}
     try:
         accept(args, report)
