@@ -9,17 +9,20 @@ public struct AgentActivity {
     private var timestamps: [Int: Date] = [:]
     public init() {}
     public static func isAgent(_ executable: String) -> Bool {
+        isAgent(executable, catalog: .load())
+    }
+    private static func isAgent(_ executable: String, catalog: AgentCatalog) -> Bool {
         let base = (executable as NSString).lastPathComponent
         if executable.contains(".app/Contents/") {
             return (executable.contains("/ChatGPT.app/Contents/") && base == "codex") ||
                 (executable.contains("/Application Support/Claude/claude-code/") && base == "claude")
         }
         switch base {
-        case "claude", "codex", "cursor-agent", "opencode", "aider", "ori", "t-opencode", "t-aider", "t-ori",
-             "opencode-darwin-arm64", "opencode-darwin-x64", "opencode-darwin-x64-baseline":
-            return true
+        case "opencode-darwin-arm64", "opencode-darwin-x64", "opencode-darwin-x64-baseline":
+            return catalog.contains("opencode")
         default:
-            return base.hasPrefix("codex-aarch64-") || base.hasPrefix("codex-x86_64-")
+            return catalog.contains(base) || (catalog.contains("codex") &&
+                (base.hasPrefix("codex-aarch64-") || base.hasPrefix("codex-x86_64-")))
         }
     }
 
@@ -65,8 +68,8 @@ public struct AgentActivity {
             return (pid, parent, String(pieces[2]))
         }
     }
-    static func networkSampleArguments(processes: String) -> [String]? {
-        let agents = Self.processes(processes).filter { Self.isAgent($0.command) }
+    static func networkSampleArguments(processes: String, catalog: AgentCatalog = .load()) -> [String]? {
+        let agents = Self.processes(processes).filter { Self.isAgent($0.command, catalog: catalog) }
         guard !agents.isEmpty else { return nil }
         // nettop rejects more than 20 PID filters. With more agents, take one
         // sample and let observe filter the rows by the same agent PIDs.
@@ -76,9 +79,10 @@ public struct AgentActivity {
     public mutating func observe(processes: String, assertions: String, network: String, now: Date) -> Bool {
         observeState(processes: processes, assertions: assertions, network: network, now: now) == .active
     }
-    mutating func observeState(processes: String, assertions: String, network: String, now: Date) -> AgentObservation {
+    mutating func observeState(processes: String, assertions: String, network: String, now: Date,
+                               catalog: AgentCatalog = .load()) -> AgentObservation {
         let rows = Self.processes(processes)
-        let agents = Set(rows.filter { Self.isAgent($0.command) }.map(\.pid))
+        let agents = Set(rows.filter { Self.isAgent($0.command, catalog: catalog) }.map(\.pid))
         let claude = Set(rows.filter { ($0.command as NSString).lastPathComponent == "claude" }.map(\.pid))
         var active = rows.contains { ($0.command as NSString).lastPathComponent == "caffeinate" && claude.contains($0.parent) }
         if assertions.range(of: #"pid [0-9]+\((Claude|ChatGPT)\):.*(PreventUserIdleSystemSleep|PreventSystemSleep|NoIdleSleepAssertion) named"#, options: .regularExpression) != nil { active = true }

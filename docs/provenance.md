@@ -10,6 +10,15 @@ The agent list and managed launcher names follow
 [`t` at `4c28c5a`](https://github.com/agenthangar/t/tree/4c28c5a72c64eba778edb28e7e47b6fc4ffa2431)
 in `libexec/t_workflow.py` and `zsh/agent.zsh`.
 
+The optional catalog from [t issue #702](https://github.com/agenthangar/t/issues/702)
+is `$XDG_STATE_HOME/t/runtime/agents.tsv` (default `~/.local/state/t/runtime/agents.tsv`).
+The first line is `t-agents-v1`. Each subsequent line contains a unique executable
+basename, a tab and the agent ID, followed by a newline. Both names start with an
+ASCII letter or digit and may include dots, underscores and hyphens, up to 64
+characters each. Nightr accepts a user-owned regular file with mode 0600 and
+a maximum size of 16 KiB. Each probe uses a single snapshot for PID selection
+and activity detection.
+
 Copied runtime sources: `zsh/nosleep.zsh`, `zsh/nosleep-fallback.zsh`,
 `libexec/nosleep_config.py`, `libexec/nosleep_hotspot.py`,
 `libexec/nosleep_wifi.py`, and `libexec/nosleep_wifi.swift`.
