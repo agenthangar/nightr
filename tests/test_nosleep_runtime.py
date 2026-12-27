@@ -39,6 +39,7 @@ def zsh(tmp_path):
 
     def call(snippet, _tty=False, **extra):
         env = {"HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
+               "XDG_STATE_HOME": str(home / ".local/state"),
                "PATH": f"{bins}:{os.environ.get('PATH', '')}", "TERM": "dumb",
                "FAKE_PS": str(tmp_path / "ps.txt"), **extra,
                "NIGHTR_TEST_NO_NATIVE": "1"}
@@ -502,6 +503,49 @@ def test_zsh_nosleep_managed_agents_require_activity(nosleep, tmp_path):
     assert sorted(names.split(", ")) == ["aider", "opencode", "ori"]
     filters = nosleep.log.read_text().splitlines()[0].split()
     assert sorted(int(filters[i + 1]) for i, flag in enumerate(filters) if flag == "-p") == list(range(10, 20))
+
+
+def test_zsh_nosleep_agent_catalog_refreshes_during_monitoring(nosleep, tmp_path):
+    state = tmp_path / "state"
+    catalog = state / "t/runtime/agents.tsv"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text("t-agents-v1\ncodex\tcodex\n")
+    catalog.chmod(0o600)
+    nosleep.table.write_text("10 1 /bin/sample-cli\n11 1 t-sample\n12 1 sample-cli-helper\n"
+                             "13 1 /Applications/Other.app/Contents/MacOS/sample-cli\n")
+    nosleep.net.write_text("sample-cli.10,,,\ntcp4 socket,100,0,\n")
+    result = nosleep(
+        '_nosleep_busy_at; echo "$REPLY"; '
+        'printf "sample-cli\\tsample\\nt-sample\\tsample\\n" >> "$CATALOG"; '
+        '_nosleep_busy_at; echo "$REPLY"; '
+        'printf "sample-cli.10,,,\\ntcp4 socket,70000,0,\\n" > "$FAKE_NETTOP"; '
+        '_nosleep_busy_at; echo "$REPLY $_NOSLEEP_WHO"; '
+        'rm "$CATALOG"; _nosleep_busy_at; echo "$REPLY"',
+        XDG_STATE_HOME=str(state), CATALOG=str(catalog))
+    assert result.returncode == 0, result.stderr
+    missing, baseline, active, removed = result.stdout.splitlines()
+    assert missing == baseline == removed == "0"
+    assert active.endswith(" sample")
+    assert int(active.split()[0]) > 0
+    assert len(nosleep.log.read_text().splitlines()) == 2
+    assert all("-p 10 -p 11 -J" in line for line in nosleep.log.read_text().splitlines())
+
+
+@pytest.mark.parametrize("data", [
+    "t-agents-v2\ncustom\tcustom\n",
+    "t-agents-v1\ncustom\tcustom\n../other\tother\n",
+    "t-agents-v1\ncustom\tcustom\ncustom\tother\n",
+    "t-agents-v1\ncustom\tcustom",
+    "t-agents-v1\ncustom\tcustom\n" + "x" * 16384,
+])
+def test_zsh_nosleep_invalid_catalog_uses_standalone_agents(zsh, data):
+    path = zsh.home / ".local/state/t/runtime/agents.tsv"
+    path.parent.mkdir(parents=True)
+    path.write_text(data)
+    path.chmod(0o600)
+    result = zsh('_nosleep_load_agent_catalog; _nosleep_agent_of_comm custom; echo "custom=$REPLY"; '
+                 '_nosleep_agent_of_comm aider; echo "aider=$REPLY"')
+    assert result.stdout.splitlines() == ["custom=", "aider=aider"]
 
 
 def test_zsh_nosleep_agent_of_comm_counts_the_desktop_apps_agents(zsh):

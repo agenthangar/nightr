@@ -23,7 +23,10 @@ jobs:
       - name: Isolated runtime and helper tests
         run: python -m pytest --cov --cov-report=term-missing --cov-fail-under=97 --junitxml=python-results.xml
       - name: Require CLI agent regression coverage
-        run: python3 scripts/check_agent_tests.py python-results.xml test_zsh_nosleep_managed_agents_require_activity
+        run: >-
+          python3 scripts/check_agent_tests.py python-results.xml
+          test_zsh_nosleep_managed_agents_require_activity
+          test_zsh_nosleep_agent_catalog_refreshes_during_monitoring
 
   swift-core:
     runs-on: ubuntu-latest
@@ -43,6 +46,8 @@ jobs:
           for test in \
             PlatformTests.testAllCodingAgentLaunchersRequireTrafficAfterBaseline \
             PlatformTests.testInterpreterEntryPointsSelectOnlyAgentPIDs \
+            PlatformTests.testAgentCatalogRefreshesBetweenProbes \
+            PlatformTests.testInvalidAgentCatalogUsesBundledAgents \
             CoreTests.testPendingAgentCheckIsVisibleWithoutReportingAnActiveAgent \
             GUIRoutingTests.testAgentRowRequiresAnActiveObservationOutsideForceMode
           do

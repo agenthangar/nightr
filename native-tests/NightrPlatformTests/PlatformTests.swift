@@ -132,6 +132,47 @@ final class PlatformTests: XCTestCase {
         XCTAssertFalse(detector.observe(processes: resolved, assertions: "", network: "python3.13,,,\ntcp4 socket,65536,0,", now: now.addingTimeInterval(30)))
         XCTAssertTrue(detector.observe(processes: resolved, assertions: "", network: "Python.11,,,\ntcp4 socket,65536,0,", now: now.addingTimeInterval(60)))
     }
+    func testAgentCatalogRefreshesBetweenProbes() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("agents.tsv").path
+        let processes = "10 1 /bin/sample-cli\n11 1 t-sample\n12 1 sample-cli-helper\n13 1 /Applications/Other.app/Contents/MacOS/sample-cli"
+        let before = AgentCatalog.load(path: path)
+        XCTAssertTrue(before.contains("aider"))
+        XCTAssertNil(AgentActivity.networkSampleArguments(processes: processes, catalog: before))
+        let entries = "t-agents-v1\nsample-cli\tsample\nt-sample\tsample\n"
+        try Data(entries.utf8).write(to: URL(fileURLWithPath: path))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        let catalog = AgentCatalog.load(path: path)
+        let filters = try XCTUnwrap(AgentActivity.networkSampleArguments(processes: processes, catalog: catalog))
+        XCTAssertEqual(filters, ["-x", "-n", "-s", "1", "-L", "1", "-p", "10", "-p", "11", "-J", "bytes_in,bytes_out"])
+        try FileManager.default.removeItem(atPath: path)
+        var detector = AgentActivity()
+        let now = Date()
+        XCTAssertEqual(detector.observeState(processes: processes, assertions: "", network: "", now: now, catalog: catalog), .checking)
+        let network = "sample-cli.10,,,\ntcp4 socket,65536,0,"
+        XCTAssertEqual(detector.observeState(processes: processes, assertions: "", network: network, now: now.addingTimeInterval(30), catalog: catalog), .active)
+        XCTAssertEqual(detector.observeState(processes: processes, assertions: "", network: network, now: now.addingTimeInterval(60), catalog: .load(path: path)), .idle)
+    }
+    func testInvalidAgentCatalogUsesBundledAgents() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("agents.tsv")
+        let valid = "t-agents-v1\ncustom\tcustom\n"
+        for content in ["t-agents-v2\ncustom\tcustom\n", valid + "../other\tother\n",
+                        valid + "custom\tother\n", String(valid.dropLast()), valid + String(repeating: "x", count: 16_384)] {
+            try Data(content.utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            let catalog = AgentCatalog.load(path: file.path)
+            XCTAssertTrue(catalog.contains("aider"))
+            XCTAssertFalse(catalog.contains("custom"))
+        }
+        try Data(valid.utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        XCTAssertFalse(AgentCatalog.load(path: file.path).contains("custom"))
+    }
     func testClaudeChildAndDesktopAssertionsCount() {
         var detector = AgentActivity()
         XCTAssertTrue(detector.observe(processes: "10 1 /bin/claude\n20 10 /usr/bin/caffeinate", assertions: "", network: "", now: Date()))

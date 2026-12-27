@@ -1044,6 +1044,36 @@ _nosleep_net_working() {
   (( floor < NOSLEEP_NET_MIN )) && floor=$NOSLEEP_NET_MIN
   (( bytes >= floor ))
 }
+# Read the same bounded, private snapshot as the native controller. Catalog
+# entries are literal executable names, never shell patterns or commands.
+typeset -gA _NOSLEEP_BUNDLED_AGENTS=(
+  claude claude codex codex cursor-agent cursor opencode opencode aider aider ori ori
+  t-opencode opencode t-aider aider t-ori ori
+)
+typeset -gA _NOSLEEP_AGENTS=( "${(@kv)_NOSLEEP_BUNDLED_AGENTS}" )
+_nosleep_load_agent_catalog() {
+  local LC_ALL=C root=${XDG_STATE_HOME:-} fd data line exe label
+  local -A info names
+  _NOSLEEP_AGENTS=( "${(@kv)_NOSLEEP_BUNDLED_AGENTS}" )
+  [[ $root == /* ]] || root=$HOME/.local/state
+  [[ -f $root/t/runtime/agents.tsv ]] || return 0
+  zmodload zsh/system zsh/stat || return 0
+  sysopen -r -o cloexec,nofollow,nonblock -u fd "$root/t/runtime/agents.tsv" 2>/dev/null || return 0
+  if zstat -H info -f "$fd" && (( info[uid] == UID && (info[mode] & 8#170777) == 8#100600 &&
+                                  info[size] > 0 && info[size] <= 16384 )); then
+    sysread -i "$fd" -s 16385 data
+  fi
+  exec {fd}<&-
+  [[ ${#data} == ${info[size]} && $data == $'t-agents-v1\n'*$'\n' ]] || return 0
+  data=${data#$'t-agents-v1\n'}
+  for line in "${(@f)${data%$'\n'}}"; do
+    [[ $line =~ $'^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\t([A-Za-z0-9][A-Za-z0-9._-]{0,63})$' ]] || return 0
+    exe=$match[1] label=$match[2]
+    [[ -z ${names[$exe]:-} ]] || return 0
+    names[$exe]=$label
+  done
+  (( ${#names} )) && _NOSLEEP_AGENTS=( "${(@kv)names}" )
+}
 # _nosleep_agent_of_comm <comm> — REPLY = the agent a process name belongs to,
 # empty for anything else. Keep the CLI process-name match here
 # because nosleep also works when the standalone t plugin is absent. (ps
@@ -1061,12 +1091,9 @@ _nosleep_agent_of_comm() {
     fi
   else
     case "${1:t}" in
-      claude) REPLY=claude ;;
-      codex|codex-aarch64-*|codex-x86_64-*) REPLY=codex ;;
-      cursor-agent) REPLY=cursor ;;
-      opencode|t-opencode|opencode-darwin-arm64|opencode-darwin-x64|opencode-darwin-x64-baseline) REPLY=opencode ;;
-      aider|t-aider) REPLY=aider ;;
-      ori|t-ori) REPLY=ori ;;
+      codex-aarch64-*|codex-x86_64-*) REPLY=${_NOSLEEP_AGENTS[codex]:-} ;;
+      opencode-darwin-arm64|opencode-darwin-x64|opencode-darwin-x64-baseline) REPLY=${_NOSLEEP_AGENTS[opencode]:-} ;;
+      *) REPLY=${_NOSLEEP_AGENTS[${1:t}]:-} ;;
     esac
   fi
 }
@@ -1134,6 +1161,7 @@ _nosleep_busy_at() {
   local pid ppid comm prev rest now=$EPOCHSECONDS
   local -A pcomm agent moved socks at
   local -a caf args who interpreters
+  _nosleep_load_agent_catalog
   while read -r pid ppid comm; do
     [[ $pid == <-> ]] || continue
     pcomm[$pid]=${comm:t}
@@ -1153,13 +1181,13 @@ _nosleep_busy_at() {
       case "${interpreter:t}" in
         Python|python|python3|python3.<->)
           [[ ${script:t} == aider || ( $script == -m && $module == aider ) ]] || continue
-          agent[$pid]=aider ;;
+          agent[$pid]=${_NOSLEEP_AGENTS[aider]:-} ;;
         node)
           [[ ${script:t} == opencode ]] || continue
-          agent[$pid]=opencode ;;
+          agent[$pid]=${_NOSLEEP_AGENTS[opencode]:-} ;;
         *) continue ;;
       esac
-      args+=(-p "$pid")
+      [[ -n ${agent[$pid]} ]] && args+=(-p "$pid")
     done < <(ps -ww -p "${(j:,:)interpreters}" -o pid=,args= 2>/dev/null)
   fi
   for ppid in "${caf[@]}"; do

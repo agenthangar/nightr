@@ -47,7 +47,9 @@ Legacy `nosleep` commands still work.
 
 ## Agent controls
 
-Agent checks cover Claude Code, Codex, Cursor Agent, OpenCode, Aider and Ori Code.
+Nightr checks the agent list that `t` writes during setup and updates. A running
+monitor picks up changes on its next probe. Without a valid list, Nightr uses
+its built-in support for Claude Code, Codex, Cursor Agent, OpenCode, Aider and Ori Code.
 
 Run `nightr mcp` to give coding agents tools to inspect readiness, start or stop
 protection, and manage hotspot recovery. Status tools are read-only. Protection

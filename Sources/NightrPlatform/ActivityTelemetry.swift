@@ -136,6 +136,7 @@ struct AgentProbe: Sendable {
     var processes: String
     var assertions: String
     var network: String
+    var catalog: AgentCatalog = .bundled
 }
 
 actor AgentActivityMonitor {
@@ -171,7 +172,8 @@ actor AgentActivityMonitor {
     private func complete(_ result: AgentProbe?, now: Date) {
         defer { refreshing = false; discardPending = false }
         guard !discardPending, let result else { return }
-        observation = detector.observeState(processes: result.processes, assertions: result.assertions, network: result.network, now: now)
+        observation = detector.observeState(processes: result.processes, assertions: result.assertions,
+                                            network: result.network, now: now, catalog: result.catalog)
         refreshedAt = now
     }
     static func read() -> AgentProbe? {
@@ -187,12 +189,13 @@ actor AgentActivityMonitor {
         if !pidList.isEmpty, let arguments = text("/bin/ps", ["-ww", "-p", pidList, "-o", "pid=,args="]) {
             processes = AgentActivity.resolveInterpreters(processes: processes, arguments: arguments)
         }
+        let catalog = AgentCatalog.load()
         let network: String
-        if let arguments = AgentActivity.networkSampleArguments(processes: processes) {
+        if let arguments = AgentActivity.networkSampleArguments(processes: processes, catalog: catalog) {
             guard let sample = text("/usr/bin/nettop", arguments) else { return nil }
             network = sample
         } else { network = "" }
-        return AgentProbe(processes: processes, assertions: assertions, network: network)
+        return AgentProbe(processes: processes, assertions: assertions, network: network, catalog: catalog)
         #else
         return nil
         #endif
