@@ -22,6 +22,10 @@ from AgentHangar's `t`. The desktop app, CLI and website share this repository.
   login-service install or DNS mutation as a test. Use mocked system commands,
   sandbox HOME/XDG paths and isolated temporary state. Strip COV_CORE_* from
   child copies of measured binaries. Native UI tests require explicit opt-in.
+- For macOS integration fixes, consult [desktop integration tests](docs/desktop-integrations.md).
+  Trace the action to the requesting executable. Verify signing changes in
+  the distributed payload and distinguish simulated tests, signature evidence
+  and observed system behavior in the PR.
 - Physical battery acceptance runs only with the signed candidate on the
   enrolled, dedicated MacBook described in docs/battery-lab.md.
 - Use only synthetic data in demos. No auth state, user configuration, transcripts

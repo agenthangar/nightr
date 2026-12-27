@@ -1,4 +1,4 @@
-"""Require the agent activity regressions to run and pass in CI."""
+"""Require the selected regression tests to run and pass in CI."""
 import sys
 import xml.etree.ElementTree as ET
 

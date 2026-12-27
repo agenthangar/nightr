@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import urllib.request
 import notary_checkpoint
+import verify_release
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -55,8 +56,22 @@ def runtime(lock, destination):
     shutil.copy2(ROOT / "packaging/python3", destination / "bin/python3")
     (destination / "bin/python3").chmod(0o755)
 
+def write_app_info(app, version, team, revision):
+    info = {"CFBundleIdentifier": "ai.nightr.app", "CFBundleName": "Nightr", "CFBundleDisplayName": "Nightr",
+            "CFBundleExecutable": "NightrApp", "CFBundleIconFile": "Nightr", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
+            "CFBundleVersion": version, "NightrSourceRevision": revision,
+            "LSMinimumSystemVersion": "13.0", "LSUIElement": True,
+            "NSHighResolutionCapable": True, "NightrTeamID": team, "NightrProtocolVersion": 1,
+            "NSLocationUsageDescription": "Nightr uses Location Services to find nearby Wi-Fi networks when you choose a backup hotspot.",
+            "NSLocationAlwaysAndWhenInUseUsageDescription": "Nightr uses Location Services to find your chosen backup hotspot during recovery.",
+            "NSLocationWhenInUseUsageDescription": "Nightr uses location permission to show nearby Wi-Fi names when you choose a hotspot."}
+    with (app / "Contents/Info.plist").open("wb") as output: plistlib.dump(info, output)
+
 def sign(path, identity, identifier=None):
-    arguments = ["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp", "--sign", identity]
+    timestamp = "--timestamp=none" if identity == "-" else "--timestamp"
+    arguments = ["/usr/bin/codesign", "--force", "--options", "runtime", timestamp, "--sign", identity]
+    if identifier == "ai.nightr.app":
+        arguments += ["--entitlements", ROOT / "packaging/Nightr.entitlements"]
     if identifier: arguments += ["--identifier", identifier]
     run(*arguments, path)
 
@@ -126,15 +141,7 @@ def main():
             render_app_icon(resources)
             phase("Downloading checksum-pinned standalone Python runtimes")
             runtime(json.loads((ROOT / "packaging/runtime-lock.json").read_text()), resources / "runtime")
-            info = {"CFBundleIdentifier": "ai.nightr.app", "CFBundleName": "Nightr", "CFBundleDisplayName": "Nightr",
-                    "CFBundleExecutable": "NightrApp", "CFBundleIconFile": "Nightr", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": args.version,
-                    "CFBundleVersion": args.version, "NightrSourceRevision": run("git", "-C", ROOT, "rev-parse", "HEAD"),
-                    "LSMinimumSystemVersion": "13.0", "LSUIElement": True,
-                    "NSHighResolutionCapable": True, "NightrTeamID": team, "NightrProtocolVersion": 1,
-                    "NSLocationUsageDescription": "Nightr uses Location Services to find nearby Wi-Fi networks when you choose a backup hotspot.",
-                    "NSLocationAlwaysAndWhenInUseUsageDescription": "Nightr uses Location Services to find your chosen backup hotspot during recovery.",
-                    "NSLocationWhenInUseUsageDescription": "Nightr uses location permission to show nearby Wi-Fi names when you choose a hotspot."}
-            with (app / "Contents/Info.plist").open("wb") as output: plistlib.dump(info, output)
+            write_app_info(app, args.version, team, run("git", "-C", ROOT, "rev-parse", "HEAD"))
             phase("Signing app and bundled executables")
             # Sign every standalone Python Mach-O before signing its enclosing app.
             magic = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
@@ -170,6 +177,7 @@ def main():
             if checkpoint.has("dmg"):
                 requirement = f'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
                 run("/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, checkpoint.path("dmg"))
+        verify_release.verify_location_access(app)
         checkpoint.notarize("app", settings["NIGHTR_NOTARY_PROFILE"], run)
         run("/usr/bin/xcrun", "stapler", "staple", app)
         run("/usr/bin/xcrun", "stapler", "validate", app)
@@ -219,7 +227,7 @@ def main():
         checkpoint.notarize("dmg", settings["NIGHTR_NOTARY_PROFILE"], run)
         run("/usr/bin/xcrun", "stapler", "staple", dmg); run("/usr/bin/xcrun", "stapler", "validate", dmg)
         phase("Verifying final signed DMG read-only")
-        run(sys.executable, ROOT / "scripts/verify_release.py", "--dmg", dmg, "--team-id", team, "--version", args.version)
+        run(sys.executable, ROOT / "scripts/verify_release.py", "--current-candidate", "--dmg", dmg, "--team-id", team, "--version", args.version)
         with dmg.open("rb") as source: digest = hashlib.file_digest(source, "sha256").hexdigest()
         manifest = {"schemaVersion": 1, "version": args.version, "platform": "macos", "minVersion": "13.0", "architectures": ["arm64", "x86_64"],
                     "teamID": team, "bundleID": "ai.nightr.app", "controllerID": "ai.nightr.controller", "helperID": "ai.nightr.powerhelper", "protocolVersion": 1,

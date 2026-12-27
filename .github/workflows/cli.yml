@@ -55,3 +55,29 @@ jobs:
           done
       - name: MCP protocol and stdio lifecycle checks
         run: python3 scripts/check_mcp.py --binary .build/debug/nightr-native
+
+  desktop-contracts:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify effective Location permissions on signed fixtures
+        run: |
+          python3 -m pip install -r requirements-dev.txt
+          python3 -m pytest -q --junitxml=signing.xml tests/test_location_signing.py tests/test_codesign_requirements.py
+          python3 scripts/check_agent_tests.py signing.xml \
+            test_production_app_signature_allows_location \
+            test_signing_another_executable_does_not_grant_location \
+            'test_valid_signature_with_wrong_location_access_is_rejected[missing]' \
+            'test_valid_signature_with_wrong_location_access_is_rejected[false]' \
+            'test_valid_signature_with_wrong_location_access_is_rejected[worker-only]' \
+            'test_signed_bundle_requires_location_purpose_strings[NSLocationUsageDescription]' \
+            'test_signed_bundle_requires_location_purpose_strings[NSLocationWhenInUseUsageDescription]' \
+            'test_signed_bundle_requires_location_purpose_strings[NSLocationAlwaysAndWhenInUseUsageDescription]'

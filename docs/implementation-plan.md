@@ -286,6 +286,8 @@ ready approved PRs under repo policy; run canonical t update after its merge.
 
 ## Acceptance
 
+Use the [desktop integration test index](desktop-integrations.md) to match each changed macOS interaction to its tests and signed runtime evidence.
+
 Standalone install without t; alias/flags/config compatibility; one monitor;
 shared app/CLI state and Stop; live setting changes; wake/login/battery/crash/
 permissions/recovery cases; hotspot prompt, retry budget, cancellation and

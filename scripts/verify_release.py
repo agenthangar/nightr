@@ -2,15 +2,32 @@
 """Read-only verification of the actual mounted notarized release (no install)."""
 import argparse
 from pathlib import Path
-import subprocess
+import plistlib
 import tempfile
 import nightr_install
+
+
+def verify_location_access(app):
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    for key in ("NSLocationUsageDescription", "NSLocationWhenInUseUsageDescription",
+                "NSLocationAlwaysAndWhenInUseUsageDescription"):
+        if not isinstance(info.get(key), str) or not info[key].strip():
+            raise ValueError(f"{app}: missing Location purpose string {key}")
+    for arch in ("arm64", "x86_64"):
+        xml = nightr_install.run(["/usr/bin/codesign", "--display", "--arch", arch,
+                                  "--entitlements", "-", "--xml", app], stdout_only=True)
+        entitlements = plistlib.loads(xml.encode()) if xml.strip() else {}
+        if entitlements.get("com.apple.security.personal-information.location") is not True:
+            raise ValueError(f"{app}: {arch} app signature lacks the Location entitlement")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dmg", required=True, type=Path)
     parser.add_argument("--team-id", required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--current-candidate", action="store_true",
+                        help="Require the current desktop permission contract")
     args = parser.parse_args()
     nightr_install.run(["/usr/bin/codesign", "--verify", "--strict", f'-R=anchor apple generic and certificate leaf[subject.OU] = "{args.team_id}"', args.dmg])
     nightr_install.run(["/usr/sbin/spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", args.dmg])
@@ -22,6 +39,11 @@ def main():
             nightr_install.verify_package(mount / "Nightr.pkg", args.team_id)
             expanded = Path(temporary) / "expanded"
             nightr_install.run(["/usr/sbin/pkgutil", "--expand-full", mount / "Nightr.pkg", expanded], timeout=120)
+            if args.current_candidate:
+                payload_app = expanded / "Payload/Applications/Nightr.app"
+                nightr_install.verify_app(payload_app, args.team_id, args.version)
+                verify_location_access(app)
+                verify_location_access(payload_app)
             guard = expanded / "Payload/Library/PrivilegedHelperTools/ai.nightr.installguard"
             script_guard = expanded / "Scripts/ai.nightr.installguard"
             requirement = f'anchor apple generic and identifier "ai.nightr.installguard" and certificate leaf[subject.OU] = "{args.team_id}"'

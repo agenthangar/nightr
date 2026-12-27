@@ -73,7 +73,26 @@ def test_restored_checkpoint_checks_exact_inline_identity_and_team(tmp_path):
         assert args[-2] == '-R=anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"'
 
 
-def test_release_verifies_dmg_and_both_package_guards_with_inline_requirements(tmp_path, monkeypatch):
+@pytest.mark.parametrize('bad_arch', ['arm64', 'x86_64'])
+def test_location_signature_requires_boolean_true_in_each_slice(tmp_path, monkeypatch, bad_arch):
+    (tmp_path / 'Contents').mkdir()
+    info = {key: 'For Wi-Fi discovery' for key in ('NSLocationUsageDescription', 'NSLocationWhenInUseUsageDescription',
+                                                   'NSLocationAlwaysAndWhenInUseUsageDescription')}
+    (tmp_path / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+
+    def display(args, *, stdout_only):
+        assert stdout_only and args[-1] == tmp_path
+        arch = args[args.index('--arch') + 1]
+        value = 1 if arch == bad_arch else True
+        return plistlib.dumps({'com.apple.security.personal-information.location': value}).decode()
+
+    monkeypatch.setattr(release.nightr_install, 'run', display)
+    with pytest.raises(ValueError, match=bad_arch):
+        release.verify_location_access(tmp_path)
+
+
+@pytest.mark.parametrize('current_candidate', [False, True])
+def test_release_verifies_dmg_and_both_package_guards_with_inline_requirements(tmp_path, monkeypatch, current_candidate):
     app = tmp_path / 'Nightr.app'
     for arch in ['arm64', 'x86_64']:
         interpreter = app / 'Contents/Resources/runtime' / arch / 'bin/python3'
@@ -92,9 +111,17 @@ def test_release_verifies_dmg_and_both_package_guards_with_inline_requirements(t
         calls.append(args)
         return 'arm64 x86_64' if args[0] == '/usr/bin/lipo' else ''
     monkeypatch.setattr(installer, 'run', run)
+    location_checked = []
+    monkeypatch.setattr(release, 'verify_location_access', location_checked.append)
     monkeypatch.setattr(sys, 'argv', ['verify_release', '--dmg', str(tmp_path / 'signed.dmg'),
-                                    '--team-id', 'ABCDE12345', '--version', '0.1.0'])
+                                    '--team-id', 'ABCDE12345', '--version', '0.1.0'] +
+                        (['--current-candidate'] if current_candidate else []))
     assert release.main() == 0
+    if current_candidate:
+        assert len(location_checked) == 2 and location_checked[0] == app
+        assert location_checked[1].parts[-3:] == ('Payload', 'Applications', 'Nightr.app')
+    else:
+        assert location_checked == []
     checks = [args for args in calls if args[0] == '/usr/bin/codesign']
     assert checks[0] == ['/usr/bin/codesign', '--verify', '--strict',
                          '-R=anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"', tmp_path / 'signed.dmg']
