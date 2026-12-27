@@ -81,3 +81,30 @@ jobs:
             'test_signed_bundle_requires_location_purpose_strings[NSLocationUsageDescription]' \
             'test_signed_bundle_requires_location_purpose_strings[NSLocationWhenInUseUsageDescription]' \
             'test_signed_bundle_requires_location_purpose_strings[NSLocationAlwaysAndWhenInUseUsageDescription]'
+      - name: Check setup preferences with isolated defaults
+        shell: bash
+        run: |
+          swift test --filter SetupChoicesTests 2>&1 | tee setup-tests.log
+          for test in \
+            testUnselectedPreferencesFollowExistingGrantsWithoutSavingThem \
+            testReopeningBeforeContinueOrAfterSkippingKeepsExplicitChoices \
+            testChangingOnlyNearbyLeavesNotificationsAndSetupCompletionAlone
+          do
+            grep -E "Test Case .*[. ]$test[^[:alnum:]_]+passed " setup-tests.log || exit 1
+          done
+
+  preview:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run preview interaction regressions
+        shell: bash
+        run: |
+          node design-preview/check-preview.cjs
+          npm install --ignore-scripts --no-save --no-audit --no-fund playwright@1.64.0
+          ./node_modules/.bin/playwright install --only-shell chromium
+          node design-preview/check-browser.cjs | tee browser-tests.log
+          grep -F 'Setup choices, skip, grants, denial and unanswered Location requests passed.' browser-tests.log
