@@ -1,4 +1,5 @@
 import XCTest
+import NightrCore
 @testable import NightrPlatform
 
 final class MemoryCredentials: CredentialStore {
@@ -74,6 +75,62 @@ final class PlatformTests: XCTestCase {
         XCTAssertTrue(detector.observe(processes: process, assertions: "", network: "codex.100,0,0\ntcp4 socket,50000,50000", now: now.addingTimeInterval(10)))
         XCTAssertFalse(AgentActivity.isAgent("/Applications/Other.app/Contents/MacOS/codex"))
         XCTAssertTrue(AgentActivity.isAgent("/Applications/ChatGPT.app/Contents/MacOS/codex"))
+    }
+    func testAllCodingAgentLaunchersRequireTrafficAfterBaseline() throws {
+        let commands = [
+            "claude", "codex", "cursor-agent", "opencode", "aider", "ori",
+            "t-opencode", "t-aider", "t-ori", "opencode-darwin-arm64",
+            "opencode-darwin-x64", "opencode-darwin-x64-baseline"
+        ]
+        let now = Date()
+        for command in commands {
+            let processes = "100 1 /usr/local/bin/\(command)"
+            let filters = try XCTUnwrap(AgentActivity.networkSampleArguments(processes: processes))
+            XCTAssertTrue(filters.contains("100"), command)
+            var detector = AgentActivity()
+            func observe(_ bytes: Int, after seconds: TimeInterval) -> AgentObservation {
+                detector.observeState(processes: processes, assertions: "",
+                    network: "\(command).100,,,\ntcp4 socket,\(bytes),0,",
+                    now: now.addingTimeInterval(seconds))
+            }
+            XCTAssertEqual(observe(100, after: 0), .checking, command)
+            XCTAssertEqual(observe(4_196, after: 30), .idle, command)
+            XCTAssertEqual(observe(69_732, after: 60), .active, command)
+            XCTAssertEqual(observe(69_732, after: 90), .idle, command)
+        }
+        for command in ["aider-helper", "opencode-server", "t-ori-helper", "python3", "node",
+                        "/Applications/Other.app/Contents/MacOS/ori"] {
+            XCTAssertFalse(AgentActivity.isAgent(command), command)
+        }
+    }
+    func testInterpreterEntryPointsSelectOnlyAgentPIDs() throws {
+        let processes = """
+        10 1 /usr/bin/python3.12
+        11 1 Python
+        12 1 node
+        13 1 python3
+        14 1 node
+        15 1 /Applications/Other.app/Contents/MacOS/Python
+        16 1 /usr/bin/curl
+        """
+        let arguments = """
+        10 /usr/bin/python3.12 /bin/aider --model sample
+        11 Python -m aider
+        12 node /bin/opencode
+        13 python3 report.py aider
+        14 node server.js opencode
+        15 Python -m aider
+        16 python3 -m aider
+        """
+        XCTAssertEqual(AgentActivity.interpreterPIDs(processes: processes), [10, 11, 12, 13, 14])
+        let resolved = AgentActivity.resolveInterpreters(processes: processes, arguments: arguments)
+        let filters = try XCTUnwrap(AgentActivity.networkSampleArguments(processes: resolved))
+        XCTAssertEqual(filters, ["-x", "-n", "-s", "1", "-L", "1", "-p", "10", "-p", "11", "-p", "12", "-J", "bytes_in,bytes_out"])
+        var detector = AgentActivity()
+        let now = Date()
+        XCTAssertFalse(detector.observe(processes: resolved, assertions: "", network: "", now: now))
+        XCTAssertFalse(detector.observe(processes: resolved, assertions: "", network: "python3.13,,,\ntcp4 socket,65536,0,", now: now.addingTimeInterval(30)))
+        XCTAssertTrue(detector.observe(processes: resolved, assertions: "", network: "Python.11,,,\ntcp4 socket,65536,0,", now: now.addingTimeInterval(60)))
     }
     func testClaudeChildAndDesktopAssertionsCount() {
         var detector = AgentActivity()

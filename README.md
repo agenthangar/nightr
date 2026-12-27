@@ -47,6 +47,8 @@ Legacy `nosleep` commands still work.
 
 ## Agent controls
 
+Agent checks cover Claude Code, Codex, Cursor Agent, OpenCode, Aider and Ori Code.
+
 Run `nightr mcp` to give coding agents tools to inspect readiness, start or stop
 protection, and manage hotspot recovery. Status tools are read-only. Protection
 stays enabled or disabled when an agent disconnects or finishes a task.

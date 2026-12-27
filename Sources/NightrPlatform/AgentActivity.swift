@@ -14,7 +14,49 @@ public struct AgentActivity {
             return (executable.contains("/ChatGPT.app/Contents/") && base == "codex") ||
                 (executable.contains("/Application Support/Claude/claude-code/") && base == "claude")
         }
-        return ["claude", "codex", "cursor-agent"].contains(base) || base.hasPrefix("codex-aarch64-") || base.hasPrefix("codex-x86_64-")
+        switch base {
+        case "claude", "codex", "cursor-agent", "opencode", "aider", "ori", "t-opencode", "t-aider", "t-ori",
+             "opencode-darwin-arm64", "opencode-darwin-x64", "opencode-darwin-x64-baseline":
+            return true
+        default:
+            return base.hasPrefix("codex-aarch64-") || base.hasPrefix("codex-x86_64-")
+        }
+    }
+
+    // Aider's Python entry point can appear as the interpreter in ps comm.
+    // Inspect only interpreter PIDs and only the script or module position.
+    private static func isInterpreter(_ command: String) -> Bool {
+        let base = (command as NSString).lastPathComponent
+        return !command.contains(".app/Contents/") &&
+            base.range(of: #"^(Python|python(3(\.[0-9]+)?)?|node)$"#, options: .regularExpression) != nil
+    }
+
+    static func interpreterPIDs(processes: String) -> [Int] {
+        Self.processes(processes).compactMap { row in
+            isInterpreter(row.command) ? row.pid : nil
+        }
+    }
+
+    static func resolveInterpreters(processes: String, arguments: String) -> String {
+        var names: [Int: String] = [:]
+        for line in arguments.split(separator: "\n") {
+            let words = line.split(maxSplits: 4, whereSeparator: \.isWhitespace)
+            guard words.count >= 3, let pid = Int(words[0]) else { continue }
+            let interpreter = (String(words[1]) as NSString).lastPathComponent
+            guard isInterpreter(interpreter) else { continue }
+            let script = (String(words[2]) as NSString).lastPathComponent
+            if interpreter == "node" && script == "opencode" {
+                names[pid] = "opencode"
+            } else if interpreter.lowercased().hasPrefix("python") &&
+                        (script == "aider" || (words[2] == "-m" && words.count >= 4 && words[3] == "aider")) {
+                names[pid] = "aider"
+            }
+        }
+        guard !names.isEmpty else { return processes }
+        return Self.processes(processes).map { row in
+            let command = isInterpreter(row.command) ? names[row.pid] ?? row.command : row.command
+            return "\(row.pid) \(row.parent) \(command)"
+        }.joined(separator: "\n")
     }
     public static func processes(_ text: String) -> [(pid: Int, parent: Int, command: String)] {
         text.split(separator: "\n").compactMap { line in

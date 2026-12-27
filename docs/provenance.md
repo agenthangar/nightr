@@ -6,6 +6,10 @@ Nightr's initial CLI is derived from
 Upstream copyright: Copyright (c) 2026 Chris O'Brien. The MIT license is retained
 in the repository's [LICENSE](../LICENSE).
 
+The agent list and managed launcher names follow
+[`t` at `4c28c5a`](https://github.com/agenthangar/t/tree/4c28c5a72c64eba778edb28e7e47b6fc4ffa2431)
+in `libexec/t_workflow.py` and `zsh/agent.zsh`.
+
 Copied runtime sources: `zsh/nosleep.zsh`, `zsh/nosleep-fallback.zsh`,
 `libexec/nosleep_config.py`, `libexec/nosleep_hotspot.py`,
 `libexec/nosleep_wifi.py`, and `libexec/nosleep_wifi.swift`.
