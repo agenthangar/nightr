@@ -75,6 +75,7 @@ def test_zshrc_never_declares_a_tied_special_as_a_plain_local():
 PS_TABLE_STUB = r"""#!/bin/bash
 # ps -Axo pid=,ppid=,comm= → the whole fixture table ("pid ppid comm")
 [[ "$1" == -Axo ]] && { cat "$FAKE_PS"; exit 0; }
+[[ "$1" == -ww && -f "${FAKE_ARGS:-}" ]] && { cat "$FAKE_ARGS"; exit 0; }
 exit 1
 """
 
@@ -475,6 +476,32 @@ def test_zsh_nosleep_agent_of_comm(zsh):
     assert r.stdout.split() == ["claude=claude", "/usr/local/bin/claude=claude", "codex=codex",
                                 "codex-aarch64-apple-darwin=codex", "cursor-agent=cursor",
                                 "/Users/me/.local/bin/cursor-agent=cursor", "node=", "zsh=", "cursor="]
+
+
+def test_zsh_nosleep_managed_agents_require_activity(nosleep, tmp_path):
+    nosleep.table.write_text(
+        "10 1 opencode\n11 1 /bin/aider\n12 1 ori\n13 1 t-opencode\n14 1 t-aider\n15 1 t-ori\n"
+        "16 1 opencode-darwin-arm64\n17 1 /usr/bin/python3.12\n18 1 Python\n19 1 node\n"
+        "20 1 python3\n21 1 node\n22 1 /Applications/Other.app/Contents/MacOS/ori\n23 1 aider-helper\n")
+    arguments = tmp_path / "args.txt"
+    arguments.write_text("17 /usr/bin/python3.12 /bin/aider --model sample\n18 Python -m aider\n"
+                         "19 node /bin/opencode\n20 python3 report.py aider\n21 node server.js opencode\n")
+    nosleep.net.write_text("".join(f"process.{pid},,,\ntcp4 socket,100,0,\n" for pid in range(10, 24)))
+    result = nosleep(
+        '_nosleep_busy_at; echo "$REPLY"; '
+        'sed -i.bak "s/,100,0,/,4196,0,/" "$FAKE_NETTOP"; '
+        '_nosleep_busy_at; echo "$REPLY"; '
+        'sed -i.bak "s/,4196,0,/,69732,0,/" "$FAKE_NETTOP"; '
+        '_nosleep_busy_at; echo "$REPLY $_NOSLEEP_WHO"; '
+        '_nosleep_busy_at; echo "$REPLY"', FAKE_ARGS=str(arguments))
+    assert result.returncode == 0, result.stderr
+    baseline, quiet, active, idle = result.stdout.splitlines()
+    assert baseline == quiet == idle == "0"
+    timestamp, names = active.split(" ", 1)
+    assert int(timestamp) > 0
+    assert sorted(names.split(", ")) == ["aider", "opencode", "ori"]
+    filters = nosleep.log.read_text().splitlines()[0].split()
+    assert sorted(int(filters[i + 1]) for i, flag in enumerate(filters) if flag == "-p") == list(range(10, 20))
 
 
 def test_zsh_nosleep_agent_of_comm_counts_the_desktop_apps_agents(zsh):

@@ -180,8 +180,13 @@ actor AgentActivityMonitor {
             guard let data = try? BoundedProcess().run(executable: URL(fileURLWithPath: path), arguments: arguments, timeout: 3) else { return nil }
             return String(decoding: data, as: UTF8.self)
         }
-        guard let processes = text("/bin/ps", ["-Axo", "pid=,ppid=,comm="]),
+        guard var processes = text("/bin/ps", ["-Axo", "pid=,ppid=,comm="]),
               let assertions = text("/usr/bin/pmset", ["-g", "assertions"]) else { return nil }
+        let interpreters = AgentActivity.interpreterPIDs(processes: processes)
+        let pidList = interpreters.map(String.init).joined(separator: ",")
+        if !pidList.isEmpty, let arguments = text("/bin/ps", ["-ww", "-p", pidList, "-o", "pid=,args="]) {
+            processes = AgentActivity.resolveInterpreters(processes: processes, arguments: arguments)
+        }
         let network: String
         if let arguments = AgentActivity.networkSampleArguments(processes: processes) {
             guard let sample = text("/usr/bin/nettop", arguments) else { return nil }

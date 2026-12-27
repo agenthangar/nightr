@@ -3,6 +3,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '20 9 * * *'
 permissions:
   contents: read
 jobs:
@@ -19,7 +21,9 @@ jobs:
       - name: Shell syntax
         run: for file in zsh/*.zsh; do zsh -n "$file" || exit; done
       - name: Isolated runtime and helper tests
-        run: python -m pytest --cov --cov-report=term-missing --cov-fail-under=97
+        run: python -m pytest --cov --cov-report=term-missing --cov-fail-under=97 --junitxml=python-results.xml
+      - name: Require CLI agent regression coverage
+        run: python3 scripts/check_agent_tests.py python-results.xml test_zsh_nosleep_managed_agents_require_activity
 
   swift-core:
     runs-on: ubuntu-latest
@@ -29,9 +33,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify pinned toolchain
         run: swift --version | tee /tmp/swift-version && grep -F 'Swift version 6.2' /tmp/swift-version
-      - name: Pure controller, network and lease tests
-        run: swift test
       - name: Install protocol check runner
         run: apt-get update && apt-get install -y --no-install-recommends python3
+      - name: Pure controller, network and lease tests
+        run: swift test --xunit-output swift-results.xml
+      - name: Require native agent regression coverage
+        run: >-
+          python3 scripts/check_agent_tests.py swift-results.xml
+          testAllCodingAgentLaunchersRequireTrafficAfterBaseline
+          testInterpreterEntryPointsSelectOnlyAgentPIDs
+          testPendingAgentCheckIsVisibleWithoutReportingAnActiveAgent
+          testAgentRowRequiresAnActiveObservationOutsideForceMode
       - name: MCP protocol and stdio lifecycle checks
         run: python3 scripts/check_mcp.py --binary .build/debug/nightr-native

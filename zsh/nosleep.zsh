@@ -93,7 +93,7 @@ _nosleep_help_style() {
 # flags for computer-use agents that need an unlocked, lit session. With the lid
 # open, failed checks are advisories and nosleep runs until Ctrl-C. With the lid shut,
 # by default it keeps holding only while BOTH signals stay fresh: internet (an HTTPS exchange with
-# api.anthropic.com or api.openai.com) and tokens burning — a local claude, codex, cursor-agent or
+# api.anthropic.com or api.openai.com) and work by Claude, Codex, Cursor Agent, OpenCode, Aider, Ori or a
 # Claude/ChatGPT app mid-turn (Claude Code runs its own caffeinate while a turn is
 # in flight; for every agent, bytes moving on its sockets since the last check — at least
 # NOSLEEP_NET_MIN a probe, 48 KiB, and NOSLEEP_NET_BPS over longer gaps, 1 KiB/s,
@@ -1044,8 +1044,8 @@ _nosleep_net_working() {
   (( floor < NOSLEEP_NET_MIN )) && floor=$NOSLEEP_NET_MIN
   (( bytes >= floor ))
 }
-# _nosleep_agent_of_comm <comm> — REPLY = the agent a process name belongs to (claude ·
-# codex · cursor), empty for anything else. Keep the CLI process-name match here
+# _nosleep_agent_of_comm <comm> — REPLY = the agent a process name belongs to,
+# empty for anything else. Keep the CLI process-name match here
 # because nosleep also works when the standalone t plugin is absent. (ps
 # reports argv[0], and cursor-agent's launcher `exec -a`s its own path — verified.)
 # The desktop apps run the same agent cores from inside a bundle, and those count too
@@ -1064,6 +1064,9 @@ _nosleep_agent_of_comm() {
       claude) REPLY=claude ;;
       codex|codex-aarch64-*|codex-x86_64-*) REPLY=codex ;;
       cursor-agent) REPLY=cursor ;;
+      opencode|t-opencode|opencode-darwin-arm64|opencode-darwin-x64|opencode-darwin-x64-baseline) REPLY=opencode ;;
+      aider|t-aider) REPLY=aider ;;
+      ori|t-ori) REPLY=ori ;;
     esac
   fi
 }
@@ -1073,7 +1076,7 @@ _nosleep_agent_of_comm() {
 #      under itself while a turn is in flight (a refcount in the binary: respawned every
 #      240 s while held, killed 30 s after the count drops to zero — so a claude reads
 #      working for ≤30 s past its turn, a tail the grace absorbs), read off one ps.
-#      Instant, no baseline; claude only — codex and cursor-agent spawn nothing of the kind.
+#      Instant, no baseline; only Claude's child counts.
 #   2. bytes moved on the agent's sockets since the previous probe, judged by
 #      _nosleep_net_working. nettop lists each process's open sockets with their LIFETIME
 #      byte counts, and the accounting is PER SOCKET (_NOSLEEP_NET, keyed "<pid> <socket>"):
@@ -1128,20 +1131,45 @@ _nosleep_app_asserting() {
 typeset -gA _NOSLEEP_NET _NOSLEEP_NET_AT
 typeset -g _NOSLEEP_WHO=''
 _nosleep_busy_at() {
-  local pid ppid comm prev now=$EPOCHSECONDS; local -A pcomm agent moved socks at; local -a caf args who
+  local pid ppid comm prev rest now=$EPOCHSECONDS
+  local -A pcomm agent moved socks at
+  local -a caf args who interpreters
   while read -r pid ppid comm; do
     [[ $pid == <-> ]] || continue
     pcomm[$pid]=${comm:t}
     [[ ${comm:t} == caffeinate ]] && caf+=("$ppid")
     _nosleep_agent_of_comm "$comm"
     [[ -n $REPLY ]] && { agent[$pid]=$REPLY; args+=(-p "$pid"); }
+    if [[ $comm != *.app/Contents/* && ${comm:t} == (Python|python|python3|python3.<->|node) ]]; then
+      interpreters+=("$pid")
+    fi
   done < <(ps -Axo pid=,ppid=,comm= 2>/dev/null)
+  # Inspect only the entry point of interpreter-backed installs. A mention of
+  # aider in another Python script's arguments is not an agent.
+  if (( ${#interpreters} )); then
+    local interpreter script module
+    while read -r pid interpreter script module rest; do
+      [[ $pid == <-> && -n ${pcomm[$pid]:-} ]] || continue
+      case "${interpreter:t}" in
+        Python|python|python3|python3.<->)
+          [[ ${script:t} == aider || ( $script == -m && $module == aider ) ]] || continue
+          agent[$pid]=aider ;;
+        node)
+          [[ ${script:t} == opencode ]] || continue
+          agent[$pid]=opencode ;;
+        *) continue ;;
+      esac
+      args+=(-p "$pid")
+    done < <(ps -ww -p "${(j:,:)interpreters}" -o pid=,args= 2>/dev/null)
+  fi
   for ppid in "${caf[@]}"; do
     [[ ${pcomm[$ppid]:-} == claude ]] && who+=("${agent[$ppid]:-claude}")
   done
   _nosleep_app_asserting && who+=("${reply[@]}")
   if (( ${#args} && $+commands[nettop] )); then
-    local name bin bout rest cur='' key bytes
+    # nettop accepts at most 20 PID filters. The row parser still checks agent PIDs.
+    (( ${#args} > 40 )) && args=()
+    local name bin bout cur='' key bytes
     while IFS=, read -r name bin bout rest; do
       if [[ $name == (tcp|udp)* ]]; then               # a socket of the process row above it
         [[ -n $cur && $bin == <-> && $bout == <-> ]] || continue
