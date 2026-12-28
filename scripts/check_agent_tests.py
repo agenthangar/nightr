@@ -3,8 +3,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-def main():
-    report, *required = sys.argv[1:]
+def require_tests(report, required):
     remaining = set(required)
     for case in ET.parse(report).iter("testcase"):
         name = case.get("name", "").removesuffix("()")
@@ -18,4 +17,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    require_tests(sys.argv[1], sys.argv[2:])

@@ -87,8 +87,13 @@ public struct NativeNetworkWorker {
 public final class DiscoveryPermission: NSObject, CLLocationManagerDelegate {
     private let manager = CLLocationManager()
     public override init() { super.init(); manager.delegate = self }
+    public var authorizationDidChange: (@MainActor () -> Void)?
+    public var servicesEnabled: Bool { CLLocationManager.locationServicesEnabled() }
+    public var status: CLAuthorizationStatus { manager.authorizationStatus }
     public func request() { manager.requestAlwaysAuthorization() }
-    nonisolated public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {}
+    nonisolated public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor [weak self] in self?.authorizationDidChange?() }
+    }
 }
 #endif
 

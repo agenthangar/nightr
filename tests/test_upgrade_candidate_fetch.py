@@ -1,5 +1,6 @@
 """Synthetic candidates/transport only; never install or invoke downloaded code."""
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -138,6 +139,50 @@ def test_later_acceptance_commit_accepts_same_source_ancestor_candidates(transpo
     assert provenance['status'] == 'passed_candidate_acquisition'
     assert provenance['baseline']['artifactID'] == 1100
     assert provenance['final']['acceptance']['samePackageReinstall'] == 'passed'
+
+
+@pytest.mark.parametrize('defect', [None, 'draft', 'prerelease', 'tag', 'url', 'digest', 'size',
+                                    'duplicate', 'tampered', 'wrong-team', 'failed-final'])
+def test_published_baseline_checks_both_assets_and_keeps_final_run_strict(transport, monkeypatch, defect):
+    transport.args.baseline_run_id = 'published'
+    installer = fetcher.check_upgrade.checks.installer
+    with zipfile.ZipFile(transport.archives[100]) as archive:
+        data = {name: archive.read(name) for name in ('nightr-release.json', 'Nightr-0.0.0-universal.dmg')}
+    if defect == 'wrong-team':
+        info = json.loads(data['nightr-release.json'])
+        info['teamID'] = 'OTHER12345'
+        data['nightr-release.json'] = json.dumps(info).encode()
+    base = f'https://github.com/{fetcher.REPOSITORY}/releases/download/v0.0.0/'
+    assets = [dict(name=name, size=len(content), digest='sha256:' + hashlib.sha256(content).hexdigest(),
+                   browser_download_url=base + name) for name, content in data.items()]
+    release = dict(tag_name='v0.0.0', draft=False, prerelease=False, published_at='2026-11-01', id=10, assets=assets)
+    if defect in ('draft', 'prerelease'): release[defect] = True
+    if defect == 'tag': release['tag_name'] = 'other'
+    if defect == 'url': assets[0]['browser_download_url'] = 'https://example.test/other'
+    if defect == 'digest': assets[0]['digest'] = None
+    if defect == 'size': assets[-1]['size'] += 1
+    if defect == 'duplicate': assets.append(assets[-1])
+    if defect == 'tampered': data[assets[-1]['name']] = b'x' * assets[-1]['size']
+    if defect == 'failed-final': transport.runs[101]['conclusion'] = 'failure'
+
+    def download(url, path, maximum):
+        assert url == base + path.name and maximum >= len(data[path.name])
+        return path.write_bytes(data[path.name])
+
+    api = fetcher.api
+    monkeypatch.setattr(fetcher, 'api', lambda path: release if path == 'releases/tags/v0.0.0' else api(path))
+    monkeypatch.setattr(installer, 'download', download)
+    evidence = {}
+    if defect:
+        with pytest.raises(RuntimeError):
+            fetcher.fetch(transport.args, evidence)
+        assert evidence.get('status') != 'passed_candidate_acquisition'
+    else:
+        fetcher.fetch(transport.args, evidence)
+        assert evidence['baseline']['tag'] == 'v0.0.0'
+        assert evidence['baseline']['dmgSHA256'] == assets[1]['digest'].removeprefix('sha256:')
+        assert evidence['final']['runID'] == '101'
+        assert evidence['sourceSHA'] == SOURCE
 
 
 @pytest.mark.parametrize('failure', ['different_source', 'not_ancestor', 'report', 'team', 'digest'])

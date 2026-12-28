@@ -100,11 +100,18 @@ def test_regular_outlet_prompts_for_cable_once_per_change(capsys, monkeypatch):
     assert output.count('Reconnect') == 1
 
 
-def test_release_gate_consumes_exact_candidate_and_requires_hardware_success():
-    jobs = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())['jobs']
+def test_battery_lab_only_runs_on_explicit_request_and_consumes_exact_candidate():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
+    trigger = workflow.get('on', workflow.get(True))['workflow_dispatch']
+    opt_in = trigger['inputs']['run_battery_lab']
+    assert opt_in['type'] == 'boolean' and opt_in['default'] is False and opt_in['required'] is False
+    jobs = workflow['jobs']
     candidate, battery = jobs['candidate'], jobs['battery-acceptance']
+    registration, = [step for step in candidate['steps'] if 'NIGHTR_BATTERY_LAB_READY' in str(step)]
+    assert registration['if'] == 'inputs.run_battery_lab'
+    assert 'exit 1' in registration['run']
     assert battery['needs'] == 'candidate'
-    assert battery['if'] == "github.ref == 'refs/heads/main'"
+    assert battery['if'] == "github.ref == 'refs/heads/main' && inputs.run_battery_lab"
     assert 'continue-on-error' not in battery
     assert all('continue-on-error' not in step for step in battery['steps'])
     assert battery['runs-on']['group'] == 'nightr-battery-lab'

@@ -1,11 +1,12 @@
 #if os(macOS)
-import CoreLocation
 import NightrCore
 import NightrPlatform
 import NightrPowerClient
 import ServiceManagement
 import SwiftUI
 import UserNotifications
+
+extension DiscoveryPermission: SetupLocationProvider {}
 
 @MainActor struct GuidedSetup: View {
     enum Step: String {
@@ -21,20 +22,18 @@ import UserNotifications
     let finish: () -> Void
     @State private var step = Step.welcome
     @State private var login = false
-    @State private var alerts = false
-    @State private var nearby = false
+    @State private var choices = SetupChoices()
     @State private var loaded = false
     @State private var helperVerified = false
     @State private var helperMessage = "Checking the power helper…"
     @State private var working = false
     @State private var notice = ""
     @State private var authorization = UNAuthorizationStatus.notDetermined
-    @State private var location = CLAuthorizationStatus.notDetermined
-    @State private var locationEnabled = false
-    @State private var discovery = DiscoveryPermission()
+    @StateObject private var location = SetupLocationAccess(provider: DiscoveryPermission())
 
     private var steps: [Step] {
-        [.welcome, .helper, .features] + (alerts ? [.notifications] : []) + (nearby ? [.location] : []) + [.finish]
+        [.welcome, .helper, .features] + (choices.alerts ? [.notifications] : []) +
+            (choices.nearby ? [.location] : []) + [.finish]
     }
     private var index: Int { steps.firstIndex(of: step) ?? 0 }
     private var helperReady: Bool { model.helperStatus == .enabled && helperVerified }
@@ -42,7 +41,7 @@ import UserNotifications
         switch step {
         case .helper: return helperReady
         case .notifications: return [.authorized, .provisional].contains(authorization)
-        case .location: return locationEnabled && location == .authorizedAlways
+        case .location: return location.canContinue
         default: return true
         }
     }
@@ -76,7 +75,9 @@ import UserNotifications
             Divider()
             HStack {
                 Button("Back") { move(-1) }.disabled(index == 0)
-                if [.notifications, .location].contains(step) && !allowed { Button("Skip for Now") { move(1) } }
+                if (step == .notifications && !allowed) || (step == .location && location.canSkip) {
+                    Button("Skip for Now") { move(1) }
+                }
                 Spacer()
                 Button(step == .finish ? "Open Nightr" : "Continue") {
                     if step == .finish { finish() }
@@ -86,11 +87,16 @@ import UserNotifications
             }.padding(18)
         }.frame(width: 630, height: 465).disabled(working)
         .task {
-            do { login = try model.store.load().launchAtLogin; loaded = true }
-            catch { notice = error.localizedDescription }
             await refresh()
-            alerts = [.authorized, .provisional].contains(authorization)
-            nearby = locationEnabled && location == .authorizedAlways
+            guard !Task.isCancelled else { return }
+            if !loaded {
+                do {
+                    login = try model.store.load().launchAtLogin
+                    choices = SetupChoices(notificationsAllowed: [.authorized, .provisional].contains(authorization),
+                                           locationAllowed: location.canContinue)
+                    loaded = true
+                } catch { notice = error.localizedDescription }
+            }
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
                 await refresh()
@@ -102,8 +108,8 @@ import UserNotifications
         case .features:
             VStack(alignment: .leading, spacing: 10) {
                 Toggle(isOn: $login) { Text("Open Nightr at login"); Text("Show Nightr in the menu bar when you sign in.") }
-                Toggle(isOn: $alerts) { Text("Hotspot notifications"); Text("Get updates about hotspot recovery.") }
-                Toggle(isOn: $nearby) { Text("Nearby Wi-Fi networks"); Text("Find a backup hotspot by name.") }
+                Toggle(isOn: $choices.alerts) { Text("Hotspot notifications"); Text("Get updates about hotspot recovery.") }
+                Toggle(isOn: $choices.nearby) { Text("Nearby Wi-Fi networks"); Text("Find a backup hotspot by name.") }
                 if login && DesktopSetup.loginPending {
                     Button("Review in Login Items") { SMAppService.openSystemSettingsLoginItems() }
                 }
@@ -126,16 +132,21 @@ import UserNotifications
                     else { Task { do { try await DesktopSetup.notifications() } catch { notice = error.localizedDescription }; await refresh() } }
                 }
             } else {
-                let needsSettings = !locationEnabled || [.restricted, .denied].contains(location)
-                Button(needsSettings ? "Open Location Settings" : "Allow Location Access") {
-                    if needsSettings { open("com.apple.preference.security?Privacy_LocationServices") } else { discovery.request() }
-                }
+                Button(location.actionTitle) {
+                    notice = ""
+                    location.activate {
+                        if !open("com.apple.preference.security?Privacy_LocationServices") {
+                            notice = "In System Settings, open Privacy & Security and choose Location Services."
+                        }
+                    }
+                }.disabled(location.state == .waiting)
             }
         default: EmptyView()
         }
     }
-    private func open(_ pane: String) {
-        if let url = URL(string: "x-apple.systempreferences:" + pane) { NSWorkspace.shared.open(url) }
+    @discardableResult private func open(_ pane: String) -> Bool {
+        guard let url = URL(string: "x-apple.systempreferences:" + pane) else { return false }
+        return NSWorkspace.shared.open(url)
     }
     private func refresh() async {
         if step == .helper && DesktopSetup.helperStatus == .enabled {
@@ -148,10 +159,13 @@ import UserNotifications
             } else { helperVerified = false; helperMessage = "Reinstall the signed copy of Nightr to verify the power helper." }
         } else { helperVerified = false }
         authorization = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
-        location = CLLocationManager().authorizationStatus
-        locationEnabled = CLLocationManager.locationServicesEnabled()
+        location.refresh()
     }
-    private func move(_ offset: Int) { notice = ""; step = steps[index + offset] }
+    private func move(_ offset: Int) {
+        if step == .location { location.leaveStep() }
+        notice = ""
+        step = steps[index + offset]
+    }
     private func applyLogin() async {
         guard !working else { return }
         working = true

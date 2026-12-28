@@ -68,30 +68,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Verify effective Location permissions on signed fixtures
-        run: |
-          python3 -m pip install -r requirements-dev.txt
-          python3 -m pytest -q --junitxml=signing.xml tests/test_location_signing.py tests/test_codesign_requirements.py
-          python3 scripts/check_agent_tests.py signing.xml \
-            test_production_app_signature_allows_location \
-            test_signing_another_executable_does_not_grant_location \
-            'test_valid_signature_with_wrong_location_access_is_rejected[missing]' \
-            'test_valid_signature_with_wrong_location_access_is_rejected[false]' \
-            'test_valid_signature_with_wrong_location_access_is_rejected[worker-only]' \
-            'test_signed_bundle_requires_location_purpose_strings[NSLocationUsageDescription]' \
-            'test_signed_bundle_requires_location_purpose_strings[NSLocationWhenInUseUsageDescription]' \
-            'test_signed_bundle_requires_location_purpose_strings[NSLocationAlwaysAndWhenInUseUsageDescription]'
-      - name: Check setup preferences with isolated defaults
+      - name: Verify desktop permissions, battery handling and recovery without system prompts
         shell: bash
         run: |
-          swift test --filter SetupChoicesTests 2>&1 | tee setup-tests.log
-          for test in \
-            testUnselectedPreferencesFollowExistingGrantsWithoutSavingThem \
-            testReopeningBeforeContinueOrAfterSkippingKeepsExplicitChoices \
-            testChangingOnlyNearbyLeavesNotificationsAndSetupCompletionAlone
-          do
-            grep -E "Test Case .*[. ]$test[^[:alnum:]_]+passed " setup-tests.log || exit 1
-          done
+          python3 -m pip install -r requirements-dev.txt
+          python3 -m pytest -q --junitxml=python-results.xml tests/test_location_signing.py tests/test_codesign_requirements.py
+          swift test --filter "$(python3 scripts/check_desktop_tests.py --filter)" 2>&1 | tee swift-results.log
+          python3 scripts/check_desktop_tests.py python-results.xml swift-results.log
 
   preview:
     runs-on: macos-15

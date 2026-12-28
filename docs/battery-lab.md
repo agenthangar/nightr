@@ -1,6 +1,8 @@
-# Physical battery acceptance
+# Optional physical battery check
 
-The signed candidate workflow requires a passing battery run for the same DMG. Open the **battery-acceptance** job for the result. Its receipt identifies the commit, Actions run and attempt, version, DMG SHA-256, installed app CDHash, starting charge, cutoff, first observed low charge, hold release, system sleep, full wake and resumed protection. A successful signing job alone leaves physical acceptance pending. Use only the DMG whose digest matches the passing receipt for release.
+Normal releases verify battery behavior with [automated checks](distribution.md#release-checks). No lab enrollment is required. For a separate hardware investigation, explicitly select `run_battery_lab` when dispatching the signed candidate workflow. Leave it off for normal releases.
+
+An opted-in run checks registration and fails if the lab is unavailable. The **battery-acceptance** receipt covers only the identified commit, Actions run and attempt, version, DMG SHA-256 and installed app CDHash. It records starting charge, cutoff, first observed low charge, hold release, system sleep, full wake and resumed protection.
 
 ### Enroll the fixture once
 

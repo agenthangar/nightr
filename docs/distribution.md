@@ -133,8 +133,8 @@ so ending preinstall does not reopen controller startup during payload writes.
 Unrelated entries at the package's public command path are rejected.
 
 Preinstall and postinstall must use the same root-owned extracted Scripts guard
-vnode and directory. This continuity is a **required, unverified integration
-assumption**, not evidence from unit tests or compilation. Each stage must also
+vnode and directory. Verify this continuity with the actual signed packages.
+Each stage must also
 come through the pinned Apple PackageKit service. A mismatch fails closed and
 retains the marker. Verify the complete signed install and upgrade flow in an
 authorized disposable macOS environment before public release.
@@ -285,15 +285,32 @@ Installed CLI `--version`/`--help` and the native bundled Python's isolated SSL
 import run with temporary HOME/XDG paths. A read-only launchd query must show the
 power helper remains unregistered. `setup --check` is deferred because it uses
 production power/network sampling; helper readiness is not asserted. The test
-does not launch UI, register services or start protection. Helper/login
-authorization, a **version-changing update**, and reboot recovery remain
-**untested** by this candidate workflow and are still required before public
-release. Unit tests and successful candidate checks do not satisfy those gates.
+does not launch UI, register services or start protection. The installer receipt
+lists anything outside this job, including the separate version-changing upgrade.
+
+### Release checks
+
+Run the following checks on the release revision before publishing.
+
+1. Require the PR checks, Python coverage, native tests and preview regressions.
+   [Desktop checks](../scripts/check_desktop_tests.py) require explicit passes for
+   battery cutoff and restoration ordering, cancellation, AC recovery, wake,
+   setup choices, Location requests and delayed or denied responses.
+   Review helper and login registration, saved intent and restart recovery against
+   the prior release. The registration, cold launch, boot identity and journal
+   tests exercise these contracts without changing system services or rebooting.
+2. Verify the notarized universal DMG, signed app and package, clean installation
+   and same-package reinstall on a disposable runner.
+3. Verify a version-changing managed upgrade from the prior public release on a
+   fresh runner. Check the source revision and DMG SHA-256 against the candidate.
+4. Publish the verified DMG and manifest together at the exact tested commit.
+   Verify the public downloads and update the cask with the same version and digest.
 
 For current candidates, the verifier checks Location purpose strings and the effective
 app entitlement in the mounted DMG and expanded PKG. The installer receipt records
-`locationSigning` and `locationPrompt` separately. Use the [signed prompt
-procedure](desktop-integrations.md#verify-a-location-fix) for runtime acceptance.
+`locationSigning` and `locationPrompt` separately. A live prompt observation is an
+[optional diagnostic](desktop-integrations.md#verify-a-location-fix). Leave it
+marked untested unless the actual dialog was observed.
 Historical upgrade and rollback baselines retain their original signing requirements.
 
 The always-run artifact step retains only `dist`'s DMG, generated manifest/cask
@@ -302,26 +319,28 @@ and `installer-acceptance.json`, named with version, dispatch SHA and run ID, fo
 fail; acceptance records each pass independently and a bounded error on failure.
 Review both the report and the job logs. A manifest/cask in this artifact is a
 candidate template: its future release URL is not evidence of a published asset.
-This workflow cannot create a GitHub release, even after limited acceptance
-passes. Publication remains deferred until the broader acceptance is complete
-and a reviewed publication path is added. Track that work in
-[issue #3](https://github.com/agenthangar/nightr/issues/3).
+The signing workflow has read-only repository access. Publish separately after
+reviewing the candidate and upgrade receipts.
 
-### Physical battery acceptance
+### Optional physical battery diagnostics
 
-After installer acceptance, the signed candidate runs on the enrolled lab
-MacBook. A successful candidate requires a passing battery receipt for the
-same commit and DMG SHA-256. The physical check exercises cutoff, sleep, wake
-and recovery. [Fixture setup and acceptance criteria](battery-lab.md)
+The default workflow skips lab registration and physical sleep testing.
+To investigate actual cutoff, sleep, wake and recovery, explicitly select
+`run_battery_lab` with an [enrolled fixture](battery-lab.md). Only that
+diagnostic run requires lab registration and its own hardware receipt.
 
 ### Disposable managed-upgrade acceptance
 
 The separate manual **Signed managed upgrade acceptance** workflow
-(`upgrade-acceptance.yml`) accepts `baseline_run_id` and `final_run_id`: successful
-main-dispatch **Signed macOS candidate** runs for the specified patch versions
-(`0.0.0` and `0.1.0` by default). Enable `desktop` to stage and install the update
-using the signed desktop updater from the baseline package.
-Both candidates must come from the **same source SHA**, and that SHA must be an
+(`upgrade-acceptance.yml`) takes a successful main signing run as `final_run_id`.
+For release verification, set `baseline_run_id` to `published`, enter the previous
+and new patch versions, and enable `desktop`. The runner downloads the previous
+release by versioned public URL, checks both assets against GitHub's sizes and
+digests, and checks the manifest and signing team before installation.
+
+For two retained builds, supply a successful signing run ID as `baseline_run_id`.
+Both retained candidates must come from the **same source SHA**. In either mode
+the final candidate's source must be an
 ancestor of the acceptance workflow's exact checked-out main commit. This permits
 new acceptance tooling to validate older retained products without changing the
 notarization checkpoint workflow's stricter same-SHA recovery rule. Keep main
@@ -333,8 +352,7 @@ fetch step alone receives a read-only GitHub token. It verifies the fixed
 repository/workflow, successful manual main runs, exact artifact names and run
 ownership, bounded downloads, four flat regular-file ZIP entries, passing fresh
 and reinstall reports, manifest identity/team and actual DMG hashes. Downloaded
-casks are never executed. These are retained candidate artifacts, not published
-release acquisition.
+casks are never executed. The final candidate is a retained artifact until publication.
 
 On a fresh GitHub-hosted `macos-15` runner, the existing `check_upgrade.py`
 acceptance harness then runs unchanged under its real nonroot UID/HOME and PTY.

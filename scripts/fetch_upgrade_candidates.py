@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch two successful same-source signed candidates for disposable upgrade acceptance.
+"""Fetch a published or same-source baseline and a signed candidate for upgrade testing.
 
 Fixed repository/workflow only. Retained products are data, never executed here.
 This does not change notarization checkpoint recovery's exact-source contract.
@@ -162,19 +162,55 @@ def fetch_one(run_id, version, source_sha, team, destination):
             'dmgSHA256': manifest['asset']['sha256'], 'version': version, 'acceptance': report}
 
 
+def fetch_published(version, team, destination):
+    """Use only versioned public assets from this repository, checked against GitHub and the manifest."""
+    installer = check_upgrade.checks.installer
+    installer.version_key(version)
+    tag = f'v{version}'
+    release = api(f'releases/tags/{tag}')
+    if (release.get('tag_name') != tag or release.get('draft') is not False or
+            release.get('prerelease') is not False or not release.get('published_at')):
+        raise RuntimeError('A published stable baseline with the exact tag is required')
+    manifest_name = 'nightr-release.json'
+    image_name = f'Nightr-{version}-universal.dmg'
+    destination.mkdir(parents=True)
+    for name, maximum in ((manifest_name, MAX_METADATA), (image_name, MAX_IMAGE)):
+        url = f'https://github.com/{REPOSITORY}/releases/download/{tag}/{name}'
+        matches = [item for item in release['assets'] if item['name'] == name]
+        if (len(matches) != 1 or matches[0].get('browser_download_url') != url or
+                not 0 < matches[0]['size'] <= maximum):
+            raise RuntimeError(f'Invalid published baseline asset: {name}')
+        asset = matches[0]
+        path = destination / name
+        if (installer.download(url, path, asset['size']) != asset['size'] or
+                'sha256:' + installer._sha256(path) != asset.get('digest')):
+            raise RuntimeError(f'Published baseline asset failed verification: {name}')
+    manifest = check_upgrade.load_candidate(destination / manifest_name, destination / image_name, version)
+    if manifest['teamID'] != team:
+        raise RuntimeError('Published baseline signing team differs')
+    return {'tag': tag, 'releaseID': release['id'], 'version': version,
+            'manifestSHA256': installer._sha256(destination / manifest_name),
+            'dmgSHA256': manifest['asset']['sha256']}
+
+
 def fetch(args, provenance):
-    for value in [args.baseline_run_id, args.final_run_id]:
+    published = args.baseline_run_id == 'published'
+    runs = [args.final_run_id] if published else [args.baseline_run_id, args.final_run_id]
+    for value in runs:
         if not re.fullmatch(r'[1-9][0-9]{0,19}', value): raise RuntimeError('Candidate run IDs must be positive decimal integers')
     workflow_sha = checked_context(args.team_id)
     workflow = api('actions/workflows/release.yml')
-    sources = [validate_run(api(f'actions/runs/{run_id}'), workflow, run_id) for run_id in [args.baseline_run_id, args.final_run_id]]
-    if sources[0] != sources[1]: raise RuntimeError('Baseline and final candidates must have the same source SHA')
+    sources = [validate_run(api(f'actions/runs/{run_id}'), workflow, run_id) for run_id in runs]
+    if len(set(sources)) != 1: raise RuntimeError('Baseline and final candidates must have the same source SHA')
     source = sources[0]
     subprocess.run(['git', 'merge-base', '--is-ancestor', source, workflow_sha], check=True, timeout=30, capture_output=True)
     provenance.update(sourceSHA=source, workflowSHA=workflow_sha, teamID=args.team_id, repository=REPOSITORY, workflow=WORKFLOW)
     if check_upgrade.checks.installer.version_key(args.baseline_version) >= check_upgrade.checks.installer.version_key(args.final_version):
         raise RuntimeError('Final candidate must be newer than baseline')
-    provenance['baseline'] = fetch_one(args.baseline_run_id, args.baseline_version, source, args.team_id, args.output / 'baseline')
+    if published:
+        provenance['baseline'] = fetch_published(args.baseline_version, args.team_id, args.output / 'baseline')
+    else:
+        provenance['baseline'] = fetch_one(args.baseline_run_id, args.baseline_version, source, args.team_id, args.output / 'baseline')
     provenance['final'] = fetch_one(args.final_run_id, args.final_version, source, args.team_id, args.output / 'final')
     provenance['status'] = 'passed_candidate_acquisition'
 

@@ -286,7 +286,7 @@ ready approved PRs under repo policy; run canonical t update after its merge.
 
 ## Acceptance
 
-Use the [desktop integration test index](desktop-integrations.md) to match each changed macOS interaction to its tests and signed runtime evidence.
+Use the [desktop integration test index](desktop-integrations.md) and [release checks](distribution.md#release-checks) to match each macOS interaction to its automated tests and signed artifact evidence.
 
 Standalone install without t; alias/flags/config compatibility; one monitor;
 shared app/CLI state and Stop; live setting changes; wake/login/battery/crash/
@@ -294,7 +294,7 @@ permissions/recovery cases; hotspot prompt, retry budget, cancellation and
 internet verification; owned installer/uninstaller/rollback/worktree isolation;
 responsive accessible websites, icon sizes, valid links and HTTPS. Run extracted
 tests, 97% Python coverage, shell syntax, CLI contract, native compilation and
-browser preview tests. Native desktop tests/macOS CI stay opt-in. No power,
+browser preview tests. Headless macOS checks run in CI. Interactive desktop tests and physical battery diagnostics stay opt-in. No power,
 network, credential or personal-config mutations during testing.
 
 ## Connectivity readiness display
