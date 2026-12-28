@@ -10,7 +10,7 @@ from urllib.request import urlopen
 def watch(run_id, expected_sha):
     url = f"https://api.github.com/repos/agenthangar/nightr/actions/runs/{run_id}"
     last_status = None
-    # Signing and physical battery acceptance are sequential jobs (90 + 95 minutes).
+    # Allow for signing (90 minutes) plus the optional lab job (95 minutes).
     deadline = time.monotonic() + 200 * 60
     while time.monotonic() < deadline:
         try:

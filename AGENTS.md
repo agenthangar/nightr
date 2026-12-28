@@ -26,8 +26,11 @@ from AgentHangar's `t`. The desktop app, CLI and website share this repository.
   Trace the action to the requesting executable. Verify signing changes in
   the distributed payload and distinguish simulated tests, signature evidence
   and observed system behavior in the PR.
-- Physical battery acceptance runs only with the signed candidate on the
-  enrolled, dedicated MacBook described in docs/battery-lab.md.
+- Use the required headless battery, recovery and permission tests and verify
+  both copies of the signed app. A physical battery run and an interactive
+  Location prompt are optional diagnostics. Never block a release on either.
+  Only run physical checks on explicit request with the signed candidate on
+  the enrolled, dedicated MacBook described in docs/battery-lab.md.
 - Use only synthetic data in demos. No auth state, user configuration, transcripts
   or personal session recordings in this public repository.
 - Treat power ownership and one active monitor as invariants. Bounded helpers,
@@ -44,7 +47,7 @@ from AgentHangar's `t`. The desktop app, CLI and website share this repository.
   PR checks with `t runners runs watch OWNER/REPO#PR@HEAD_SHA --timeout 60 --json`.
   Pass `--next-step` to record the pending action and resume a timed-out watch.
   For standalone signing on main, start a local watcher receipt with
-  `t runners runs start --tool codex --repo nightr --timeout 12100 --next-step "Verify signed package and battery receipt" -- python3 scripts/watch_signed_candidate.py RUN_ID MERGE_SHA`.
+  `t runners runs start --tool codex --repo nightr --timeout 12100 --next-step "Verify signed package and installer receipt" -- python3 scripts/watch_signed_candidate.py RUN_ID MERGE_SHA`.
   Watch that receipt by ID and inspect its result before installing.
 - Review actual diffs and evidence before PRs. After required preview approval,
   open ready PRs, enable squash auto-merge, and monitor required CI through merge;

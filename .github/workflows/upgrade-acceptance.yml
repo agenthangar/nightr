@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       baseline_run_id:
-        description: 'Successful signed baseline candidate run ID'
+        description: 'Use published for the public baseline version or a successful signed baseline run ID'
         required: true
         type: string
       final_run_id:
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Fetch authenticated same-source candidates
+      - name: Verify the baseline and signed candidate
         env:
           GH_TOKEN: ${{ github.token }}
           BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}

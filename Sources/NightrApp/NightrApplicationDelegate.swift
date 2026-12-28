@@ -133,6 +133,7 @@ import NightrCore
 
     func windowWillClose(_ notification: Notification) {
         if notification.object as? NSWindow === settingsWindow { settingsWindow = nil }
+        if notification.object as? NSWindow === setupWindow { setupWindow = nil }
     }
 
     @objc private func stopAndQuit(_ sender: Any?) { model.quit() }

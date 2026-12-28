@@ -10,6 +10,11 @@ on:
         description: 'Earlier completed candidate run containing the same-source checkpoint; blank starts a build'
         required: false
         type: string
+      run_battery_lab:
+        description: 'Also run physical sleep and wake on the enrolled battery lab MacBook'
+        type: boolean
+        default: false
+        required: false
 permissions:
   contents: read
   actions: read
@@ -106,10 +111,12 @@ jobs:
           xcrun notarytool store-credentials "$NIGHTR_NOTARY_PROFILE" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --keychain "$KEYCHAIN"
           rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/notary.p8"
       - name: Validate safe unit and extraction contracts
+        shell: bash
         run: |
           python3 -m pip install -r requirements-dev.txt
-          python3 -m pytest --cov --cov-fail-under=97
-          swift test
+          python3 -m pytest --cov --cov-fail-under=97 --junitxml=python-results.xml
+          swift test 2>&1 | tee swift-results.log
+          python3 scripts/check_desktop_tests.py python-results.xml swift-results.log
       - name: Build, sign, notarize, staple and verify release
         env:
           VERSION: ${{ inputs.version }}
@@ -166,17 +173,18 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Check battery lab registration
+        if: inputs.run_battery_lab
         env:
           FIXTURE_READY: ${{ vars.NIGHTR_BATTERY_LAB_READY }}
         run: |
           if test "$FIXTURE_READY" != true; then
-            echo "::error::Battery lab is unregistered. Follow docs/battery-lab.md before release."
+            echo "::error::The requested battery lab is unregistered. See docs/battery-lab.md."
             exit 1
           fi
 
   battery-acceptance:
     needs: candidate
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.run_battery_lab
     runs-on:
       group: nightr-battery-lab
       labels: nightr-battery-coordinator

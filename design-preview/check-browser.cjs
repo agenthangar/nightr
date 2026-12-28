@@ -7,7 +7,8 @@ const { chromium } = require('playwright');
 
 async function run() {
   const files = new Map([
-    ['index.html', 'text/html'], ['activity.html', 'text/html'], ['nightr-app-icon.png', 'image/png']
+    ['index.html', 'text/html'], ['activity.html', 'text/html'], ['setup.html', 'text/html'],
+    ['nightr-app-icon.png', 'image/png']
   ]);
   const server = http.createServer(async (req, res) => {
     const file = new URL(req.url, 'http://localhost').pathname.slice(1);
@@ -30,6 +31,7 @@ async function run() {
         await locator.screenshot({path:path.join(process.env.NIGHTR_PREVIEW_CAPTURES, name + '.png')});
       }
     };
+    await require('./check-setup.cjs')(page, base, capture);
     await page.goto(base + '/index.html#settings/connectivity');
     for (const theme of ['light','dark']) {
       await page.evaluate(t => NightrPreview.setAppearance(t), theme);
