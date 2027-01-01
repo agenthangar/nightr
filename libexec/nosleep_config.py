@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Machine defaults for nosleep. The file is data, never shell code."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -141,9 +142,19 @@ def write(path, before, values):
             temporary = Path(file.name)
             os.fchmod(file.fileno(), mode)
             file.write(payload)
-        if (target.read_bytes() if target.exists() else None) != before or Path(os.path.realpath(path)) != target:
-            raise ValueError("config changed while editing; run nosleep config again")
-        os.replace(temporary, target)
+        # Match SettingsStore.save on the resolved directory. The target inode
+        # itself is replaced, so locking that inode would not serialize writers.
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("Another Settings save is in progress; run nosleep config again") from error
+            if (target.read_bytes() if target.exists() else None) != before or Path(os.path.realpath(path)) != target:
+                raise ValueError("config changed while editing; run nosleep config again")
+            os.replace(temporary, target)
+        finally:
+            os.close(directory)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

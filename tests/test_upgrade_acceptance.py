@@ -1,9 +1,11 @@
 """Synthetic contracts only: never install, elevate, sign or contact services."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -87,6 +89,60 @@ def test_nonprivileged_signature_commands_pass_through_unchanged(monkeypatch):
     assert calls == [command]
 
 
+def test_managed_upgrade_preflight_is_noninteractive_for_either_entry_point(monkeypatch):
+    calls = []
+    monkeypatch.setattr(upgrade.subprocess, 'run', lambda command, **kw: calls.append(command))
+    report = {}
+    proxy = upgrade.NoPromptSubprocess(SimpleNamespace(), report)
+    with pytest.raises(RuntimeError, match='Unexpected'):
+        proxy.run(['/usr/bin/sudo', '-v'])
+    report['managedUpgrade'] = 'started'
+    proxy.run(['/usr/bin/sudo', '-v'])
+    assert calls == [['/usr/bin/sudo', '-n', '-v']]
+
+
+@pytest.mark.parametrize('outcome', ['blocked', 'stale', 'other error', 'bypassed', 'changed payload'])
+def test_unmanaged_upgrade_requires_fresh_preinstall_refusal_and_intact_baseline(tmp_path, monkeypatch, outcome):
+    lock = tmp_path / 'controller.lock'
+    lock.touch()
+    log = tmp_path / 'install.log'
+    refusal = './preinstall: Nightr installer guard refused the operation: liveController\n'
+    log.write_text(refusal)
+    package = tmp_path / 'Nightr.pkg'
+    monkeypatch.setattr(upgrade, 'INSTALL_LOG', log)
+    monkeypatch.setattr(upgrade.checks.installer, 'CONTROLLER_LOCK', lock)
+    verified = []
+    monkeypatch.setattr(upgrade.checks.installer, 'verify_package', lambda path, team: verified.append((path, team)))
+    def run(command, **kw):
+        assert verified == [(package, 'TEAM123456')]
+        assert command == ['/usr/bin/sudo', '-n', '/usr/sbin/installer', '-verboseR', '-dumplog',
+                           '-pkg', package, '-target', '/']
+        with lock.open('rb') as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if outcome != 'stale':
+            with log.open('a') as output:
+                output.write(refusal.replace('liveController', 'invalidPhase') if outcome == 'other error' else refusal)
+        return SimpleNamespace(returncode=0 if outcome == 'bypassed' else 1, stdout='', stderr='generic failure')
+    def verify(team, version):
+        assert (team, version) == ('TEAM123456', '0.1.5')
+        if outcome == 'changed payload': raise RuntimeError('changed payload')
+        verified.append(version)
+    monkeypatch.setattr(upgrade.checks, 'run', run)
+    monkeypatch.setattr(upgrade.checks, 'verify_installation', verify)
+    report = {}
+    baseline = {'teamID': 'TEAM123456', 'version': '0.1.5'}
+    if outcome == 'blocked':
+        upgrade.check_controller_exclusion(package, baseline, report)
+        assert verified[-1] == '0.1.5'
+        assert 'preinstall refused liveController' in report['unmanagedUpgrade']
+    else:
+        with pytest.raises(RuntimeError, match='without a confirmed|bypassed|changed payload'):
+            upgrade.check_controller_exclusion(package, baseline, report)
+        assert 'verified unchanged' not in report['unmanagedUpgrade']
+    with lock.open('rb') as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def test_outer_failure_replaces_stale_success_report(tmp_path, monkeypatch):
     report = tmp_path / 'report.json'
     report.write_text(json.dumps({'status': 'passed_limited_acceptance', 'managedUpgrade': 'passed'}))
@@ -98,6 +154,145 @@ def test_outer_failure_replaces_stale_success_report(tmp_path, monkeypatch):
     data = json.loads(report.read_text())
     assert data['status'] == 'failed' and data['managedUpgrade'] == 'untested'
     assert 'controller finish-update/resume' in data['untested']
+
+
+def test_signed_handoff_needs_desktop_staging_and_its_own_evidence(tmp_path, monkeypatch):
+    report = tmp_path / 'report.json'
+    arguments = ['--verify-handoff', '--disposable-github-runner', '--team-id', 'TEAM123456',
+                 '--baseline-manifest', 'old.json', '--baseline-dmg', 'old.dmg',
+                 '--final-manifest', 'new.json', '--final-dmg', 'new.dmg', '--report', str(report)]
+    launched = []
+
+    def deferred_only(command):
+        launched.append(command)
+        report.write_text(json.dumps({'status': 'passed_limited_acceptance', 'deferredActions': ['finish-update']}))
+        return 0, ''
+
+    monkeypatch.setattr(upgrade, 'require_runner', lambda opt: tmp_path)
+    monkeypatch.setattr(upgrade, 'run_pty', deferred_only)
+    assert upgrade.main(arguments) == 1 and not launched
+    assert 'requires --desktop' in json.loads(report.read_text())['error']
+    assert upgrade.main(arguments + ['--desktop']) == 1
+    assert '--verify-handoff' in launched[0]
+    assert 'Missing signed handoff evidence' in json.loads(report.read_text())['error']
+
+
+@pytest.mark.parametrize('fault', ['none', 'not paused', 'stop lost', 'menu hidden', 'owner changed', 'service loaded',
+                                   'lock lost', 'unexpected config', 'ready helper', 'dirty power',
+                                   'first identity', 'lost restart reply'])
+def test_signed_handoff_requires_live_stop_same_owner_and_visible_desktop(tmp_path, monkeypatch, fault):
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    gate = tmp_path / 'update.lock'
+    gate.touch()
+    machine = tmp_path / 'machine.lock'
+    machine.touch()
+    (runtime / 'controller.lock').touch()
+    observer = tmp_path / 'observe'
+    stop_id = '00112233-4455-6677-8899-aabbccddeeff'
+    pids = iter([15, 25])
+    running = set()
+    observed = []
+    stopped = False
+    enabled = False
+    ready = False
+    exclusion = None
+    report = {'untested': upgrade.UNTESTED}
+
+    def coordinate(command):
+        nonlocal ready
+        assert exclusion is not None and not exclusion.closed
+        if command == 'finish-update':
+            assert not running
+            running.add(next(pids))
+            if ready and fault == 'lost restart reply':
+                raise RuntimeError('lost restart reply')
+        elif command == 'prepare-update':
+            assert stopped or fault == 'first identity'
+            running.remove(min(running))
+        elif command == 'close-for-removal':
+            running.discard(33)
+        else:
+            assert command == 'check-update-recovery' and not running
+            ready = True
+
+    def socket_owner(*_):
+        return 33 if fault == 'owner changed' and 33 in running else min(running)
+
+    def flock(file, operation):
+        assert operation == fcntl.LOCK_EX | fcntl.LOCK_NB
+        if not (enabled and fault == 'lock lost' and Path(file.name) == machine):
+            raise BlockingIOError
+
+    def lockf(file, operation):
+        nonlocal exclusion
+        assert Path(file.name) == gate and operation == fcntl.LOCK_SH | fcntl.LOCK_NB
+        exclusion = file
+
+    def run(command, **options):
+        nonlocal stopped, enabled
+        assert exclusion is not None and not exclusion.closed
+        if command[0] == '/bin/ps':
+            assert int(command[3]) in running
+            return f'{upgrade.checks.installer.APP}/Contents/MacOS/NightrApp --controller-only --after-update'
+        elif command == [upgrade.checks.LINK, 'status', '--json']:
+            state = {'desiredEnabled': enabled, 'pause': 'setup' if enabled else 'stopped',
+                     'powerRestorationPending': enabled and fault == 'dirty power'}
+            if stopped and not (ready and fault == 'stop lost'):
+                state['lastStopID'] = stop_id
+            settings = {'launch_at_login': False, 'battery_protection': False, 'forever': True,
+                        'lock': enabled and fault == 'unexpected config'}
+            return json.dumps({'version': 1, 'status': {'holding': enabled and fault == 'not paused', 'state': state,
+                               'settings': settings, 'sample': {'setupReady': enabled and fault == 'ready helper'}}})
+        elif command[0] == observer:
+            observed.append(command[2:])
+            if fault == 'first identity':
+                raise RuntimeError('unexpected first owner')
+            if len(command) == 4 and fault == 'menu hidden':
+                raise RuntimeError('menu hidden')
+        elif command[0] == '/usr/bin/open':
+            assert ready and running == {25}
+            assert command[1:] == ['-n', '-g', upgrade.checks.installer.APP]
+            running.add(33)
+        elif command == [upgrade.checks.LINK, 'stop']:
+            enabled = False
+            stopped = True
+            (runtime / 'stop.json').write_text(json.dumps(stop_id))
+            (runtime / 'state.json').write_text(json.dumps({'lastStopID': stop_id, 'desiredEnabled': False, 'pause': 'stopped'}))
+        else:
+            assert command == [upgrade.checks.LINK, 'start', '--forever'] and running == {15}
+            enabled = True
+
+    def quiet():
+        assert not running
+        assert exclusion is not None and not exclusion.closed
+        if ready and fault == 'service loaded':
+            raise RuntimeError('service loaded')
+
+    peer = MagicMock()
+    peer.__enter__.return_value.getsockopt.side_effect = socket_owner
+    monkeypatch.setattr(upgrade.socket, 'socket', lambda *_: peer)
+    monkeypatch.setattr(upgrade.fcntl, 'flock', flock)
+    monkeypatch.setattr(upgrade.fcntl, 'lockf', lockf)
+    monkeypatch.setattr(upgrade, 'cdhash', lambda _: 'a' * 40)
+    monkeypatch.setattr(upgrade, 'running_apps', lambda: running.copy())
+    monkeypatch.setattr(upgrade.checks, 'require_quiet', quiet)
+    monkeypatch.setattr(upgrade.checks.installer, 'GLOBAL_LOCK', gate)
+    monkeypatch.setattr(upgrade.checks.installer, 'CONTROLLER_LOCK', machine)
+    monkeypatch.setattr(upgrade.checks.installer, 'run', run)
+    module = SimpleNamespace(state_directory=lambda: tmp_path, coordinate=coordinate)
+    if fault == 'none':
+        upgrade.check_installed_handoff(module, observer, report)
+        assert observed == [[15], [25], [25, 33]]
+        assert not running and report['signedHandoff']['durableStop'] == 'passed'
+        assert 'desktop UI relaunch' not in report['untested']
+        assert 'Settings updater initiating desktop relaunch' in report['untested']
+    else:
+        with pytest.raises(RuntimeError):
+            upgrade.check_installed_handoff(module, observer, report)
+        assert 'signedHandoff' not in report and 'desktop UI relaunch' in report['untested']
+    assert stopped == (fault != 'first identity')
+    assert not running and exclusion.closed
 
 
 @pytest.mark.parametrize('baseline_team,final_team', [('OTHER12345', 'OTHER12345'), ('TEAM123456', 'OTHER12345')])

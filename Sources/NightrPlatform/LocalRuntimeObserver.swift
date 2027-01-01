@@ -39,19 +39,23 @@ final class RuntimeHTTPRequest: NSObject, URLSessionDataDelegate, @unchecked Sen
     private let lock = NSLock()
     private var continuation: CheckedContinuation<RuntimeHTTPResponse, Error>?
     private var session: URLSession?
-    private var task: URLSessionDataTask?
+    private var deadline: DispatchWorkItem?
     private var response: HTTPURLResponse?
     private var body = Data()
-    private var finished = false
+    private var outcome: Result<RuntimeHTTPResponse, Error>?
     private let protocolClasses: [AnyClass]
+    private let delegateQueue: OperationQueue?
 
-    init(protocolClasses: [AnyClass] = []) { self.protocolClasses = protocolClasses }
+    init(protocolClasses: [AnyClass] = [], delegateQueue: OperationQueue? = nil) {
+        self.protocolClasses = protocolClasses
+        self.delegateQueue = delegateQueue
+    }
 
     func fetch(_ endpoint: RuntimeEndpoint) async throws -> RuntimeHTTPResponse {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                guard !finished else { lock.unlock(); continuation.resume(throwing: NativeOperationError.cancelled); return }
+                guard outcome == nil else { lock.unlock(); continuation.resume(throwing: NativeOperationError.cancelled); return }
                 self.continuation = continuation
                 let configuration = URLSessionConfiguration.ephemeral
                 if !protocolClasses.isEmpty { configuration.protocolClasses = protocolClasses }
@@ -62,28 +66,40 @@ final class RuntimeHTTPRequest: NSObject, URLSessionDataDelegate, @unchecked Sen
                 configuration.urlCache = nil
                 configuration.connectionProxyDictionary = [:]
                 configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
                 var request = URLRequest(url: endpoint.url)
                 request.httpMethod = "GET"
                 request.setValue("application/json", forHTTPHeaderField: "Accept")
                 self.session = session
-                let task = session.dataTask(with: request); self.task = task
-                lock.unlock()
-                task.resume()
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.timeout) { [weak self] in
+                let task = session.dataTask(with: request)
+                let deadline = DispatchWorkItem { [weak self] in
                     self?.finish(.failure(NativeOperationError.timedOut))
                 }
+                self.deadline = deadline
+                lock.unlock()
+                task.resume()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.timeout, execute: deadline)
             }
         } onCancel: { self.finish(.failure(NativeOperationError.cancelled)) }
     }
     private func finish(_ result: Result<RuntimeHTTPResponse, Error>) {
         lock.lock()
-        guard !finished else { lock.unlock(); return }
-        finished = true
-        let continuation = self.continuation, session = self.session
-        self.continuation = nil; self.session = nil; task = nil
+        guard outcome == nil else { lock.unlock(); return }
+        outcome = result
+        let session = self.session, deadline = self.deadline
+        self.deadline = nil
         lock.unlock()
+        deadline?.cancel()
         session?.invalidateAndCancel()
+    }
+    // Wait for task completion and session invalidation on the delegate queue.
+    // Foundation can deliver a custom URLProtocol's stopLoading separately.
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        lock.lock()
+        let result = outcome ?? .failure(error ?? NativeOperationError.failed)
+        let continuation = self.continuation
+        self.continuation = nil; self.session = nil
+        lock.unlock()
         continuation?.resume(with: result)
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -124,22 +140,22 @@ struct LocalRuntimeObserver: Sendable {
 
     func observe(now: Date, mlxListenerVerified: Bool = false) async -> [RuntimeObservation] {
         await withTaskGroup(of: RuntimeObservation?.self) { group in
-            group.addTask { await ollama(now: now) }
-            group.addTask { await models(.lmStudioModels, runtime: .lmStudio, now: now) }
+            group.addTaskUnlessCancelled { await ollama(now: now) }
+            group.addTaskUnlessCancelled { await models(.lmStudioModels, runtime: .lmStudio, now: now) }
             // Port 8080 is shared by many servers. MLX needs independently
             // verified listener ownership; llama.cpp has its own server header.
-            group.addTask { await models(mlxListenerVerified ? .mlxModels : .llamaModels,
-                                         runtime: mlxListenerVerified ? .mlx : .llamaCPP, now: now) }
+            group.addTaskUnlessCancelled { await models(mlxListenerVerified ? .mlxModels : .llamaModels,
+                                                        runtime: mlxListenerVerified ? .mlx : .llamaCPP, now: now) }
             var observations: [RuntimeObservation] = []
             for await observation in group { if let observation { observations.append(observation) } }
             return LocalRuntime.allCases.compactMap { runtime in observations.first { $0.runtime == runtime } }
         }
     }
     private func ollama(now: Date) async -> RuntimeObservation? {
-        guard let versionResponse = try? await fetch(.ollamaVersion),
+        guard !Task.isCancelled, let versionResponse = try? await fetch(.ollamaVersion),
               let versionObject = Self.object(versionResponse), let version = Self.label(versionObject["version"]),
               version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$"#, options: .regularExpression) != nil,
-              let response = try? await fetch(.ollamaModels), let object = Self.object(response),
+              !Task.isCancelled, let response = try? await fetch(.ollamaModels), let object = Self.object(response),
               let rows = object["models"] as? [[String: Any]] else { return nil }
         let models = rows.prefix(RuntimeObservation.maximumModels).compactMap { row -> LocalModelObservation? in
             guard row["remote_host"] == nil, row["remote_model"] == nil else { return nil }
@@ -152,7 +168,7 @@ struct LocalRuntimeObserver: Sendable {
         return RuntimeObservation(runtime: .ollama, version: version, observedAt: now, models: models)
     }
     private func models(_ endpoint: RuntimeEndpoint, runtime: LocalRuntime, now: Date) async -> RuntimeObservation? {
-        guard let response = try? await fetch(endpoint), let object = Self.object(response) else { return nil }
+        guard !Task.isCancelled, let response = try? await fetch(endpoint), let object = Self.object(response) else { return nil }
         if runtime == .llamaCPP && response.server != "llama.cpp" { return nil }
         guard let rows = object[runtime == .lmStudio ? "models" : "data"] as? [[String: Any]] else { return nil }
         // Native LM Studio's required loaded_instances distinguishes its API
@@ -174,7 +190,7 @@ struct LocalRuntimeObserver: Sendable {
             return LocalModelObservation(id: id, name: runtime == .lmStudio ? Self.modelID(row["display_name"]) : nil,
                                          residency: residency, contextTokens: context)
         }
-        if runtime == .lmStudio, models.contains(where: { $0.residency == .loaded }),
+        if runtime == .lmStudio, !Task.isCancelled, models.contains(where: { $0.residency == .loaded }),
            let data = await lmStudioProcesses() {
             LMStudioProcesses.apply(data, to: &models, observedAt: now)
         }
@@ -211,7 +227,9 @@ struct LocalRuntimeObserver: Sendable {
 private enum LMStudioProcesses {
     static func read() async -> Data? {
         #if os(macOS)
-        return await Task.detached(priority: .utility) {
+        let process = BoundedProcess()
+        return await withTaskCancellationHandler { () -> Data? in
+            guard !Task.isCancelled else { return nil }
             let binary = URL(fileURLWithPath: "/Applications/LM Studio.app/Contents/Resources/app/.webpack/lms")
             var code: SecStaticCode?
             var requirement: SecRequirement?
@@ -220,9 +238,9 @@ private enum LMStudioProcesses {
                   SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
                   let requirement,
                   SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess else { return nil }
-            return try? BoundedProcess().run(executable: binary, arguments: ["ps", "--json", "--host", "127.0.0.1", "--port", "1234"],
-                                             timeout: 1.5, environment: ["PATH": "/usr/bin:/bin", "NO_COLOR": "1"])
-        }.value
+            return try? process.run(executable: binary, arguments: ["ps", "--json", "--host", "127.0.0.1", "--port", "1234"],
+                                    timeout: 1.5, environment: ["PATH": "/usr/bin:/bin", "NO_COLOR": "1"])
+        } onCancel: { process.cancel() }
         #else
         return nil
         #endif

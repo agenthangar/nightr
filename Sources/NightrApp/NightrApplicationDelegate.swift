@@ -3,18 +3,21 @@ import AppKit
 import Combine
 import SwiftUI
 import NightrCore
+import NightrController
 
 @MainActor final class NightrApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model: AppModel
     private var statusItem: NSStatusItem?
     private var statusLabel: AnyCancellable?
+    private var terminationSignal: DispatchSourceSignal?
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private let popoverDismissal = MenuPopoverDismissal()
     private lazy var popover: NSPopover = {
-        let popover = makeMenuPopover(hosting: PopoverHost(model: model, setup: { [weak self] in self?.openSetup() }) { [weak self] in
-            self?.openSettings()
-        })
+        let popover = makeMenuPopover(hosting: PopoverHost(model: model,
+                                                          setup: { [weak self] in self?.openSetup() },
+                                                          setupHelper: { [weak self] in self?.openHelperSetup() },
+                                                          settings: { [weak self] in self?.openSettings() }))
         popover.delegate = popoverDismissal
         return popover
     }()
@@ -26,16 +29,44 @@ import NightrCore
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        terminationSignal = DesktopTermination.observeSignal { [weak self] in
+            self?.model.requestTermination()
+        }
+        let event = NSAppleEventManager.shared().currentAppleEvent ?? (notification.userInfo?["NSAppleEvent"] as? NSAppleEventDescriptor)
+        let launchedAtLogin = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         installApplicationMenu()
         insertStatusItemIfNeeded()
+        let opened = event?.eventID == kAEOpenApplication
+        Task { await finishLaunching(openApplication: opened, launchedAtLogin: launchedAtLogin) }
+    }
+
+    private func finishLaunching(openApplication: Bool, launchedAtLogin: Bool) async {
+        let helperHandoff = await model.prepareHelperAfterHandoff(openApplication: openApplication, launchedAtLogin: launchedAtLogin)
+        guard !model.isTerminating else { return }
+        model.start()
         GUIEventInbox.didFinishLaunching()
-        let launch = GUILaunchConfiguration(arguments: CommandLine.arguments)
-        if launch.startup == .controller && !launch.headless && !launch.afterDesktopInstall,
-           let event = NSAppleEventManager.shared().currentAppleEvent ?? (notification.userInfo?["NSAppleEvent"] as? NSAppleEventDescriptor),
-           event.eventID == kAEOpenApplication,
-           event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue != keyAELaunchedAsLogInItem,
-           !UserDefaults.standard.bool(forKey: "guidedSetupCompleted") {
+        if helperHandoff {
+            await presentHelperHandoff()
+        } else if model.launch.startup == .controller && !model.launch.headless && !model.launch.hasDesktopHelperHandoff,
+                  openApplication, !launchedAtLogin,
+                  !UserDefaults.standard.bool(forKey: "guidedSetupCompleted") {
             openSetup()
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model.readyToTerminate { return .terminateNow }
+        model.requestTermination(replyTo: sender)
+        return .terminateLater
+    }
+
+    private func presentHelperHandoff() async {
+        if let verification = model.refreshHelper() { await verification.value }
+        guard setupWindow == nil, settingsWindow?.isVisible != true else { return }
+        if model.helperState == .requiresApproval {
+            openHelperSetup()
+        } else if model.helperState != .enabled, !popover.isShown {
+            reopen()
         }
     }
 
@@ -68,9 +99,9 @@ import NightrCore
         button.image = MoonSparkArtwork.menuImage
         button.target = self
         button.action = #selector(togglePopover(_:))
-        statusLabel = model.$status.combineLatest(model.$error)
-            .sink { [weak button] status, error in
-                let state = GUIProtectionSummary(status: status, error: error)
+        statusLabel = model.$feedback
+            .sink { [weak button] feedback in
+                let state = GUIProtectionSummary(status: feedback.status, error: feedback.error)
                 button?.image = MoonSparkArtwork.menuImage(for: state)
                 button?.setAccessibilityLabel("Nightr, \(state.label)")
             }
@@ -85,20 +116,29 @@ import NightrCore
     }
 
     private func showPane(at button: NSStatusBarButton) {
-        if !UserDefaults.standard.bool(forKey: "guidedSetupCompleted") { openSetup(); return }
         settingsWindow?.orderOut(nil)
+        model.refreshHelper()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
     @objc private func openSetup() {
+        showSetup(.welcome)
+    }
+
+    private func openHelperSetup() {
+        if setupWindow == nil && model.helperState.paneAction == .retry { model.retryHelperSetup() }
+        showSetup(.resumeHelper(guideCompleted: UserDefaults.standard.bool(forKey: "guidedSetupCompleted")))
+    }
+
+    private func showSetup(_ entry: GUISetupEntry) {
         popover.close()
         settingsWindow?.orderOut(nil)
         if let setupWindow { front(setupWindow); return }
-        let view = GuidedSetup(model: model) { [weak self] in
-            UserDefaults.standard.set(true, forKey: "guidedSetupCompleted")
-            self?.setupWindow?.close()
-            self?.setupWindow = nil
-            self?.reopen()
+        let view = GuidedSetup(model: model, entry: entry, later: { [weak self] in
+            self?.dismissSetup()
+        }) { [weak self] in
+            if entry != .helperOnly { UserDefaults.standard.set(true, forKey: "guidedSetupCompleted") }
+            self?.dismissSetup()
         }
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))
         window.styleMask = [.titled, .closable]
@@ -108,6 +148,11 @@ import NightrCore
         setupWindow = window
         window.center()
         front(window)
+    }
+
+    private func dismissSetup() {
+        setupWindow?.close()
+        reopen()
     }
     @objc private func showSettings(_ sender: Any?) { openSettings() }
 
@@ -207,11 +252,13 @@ import NightrCore
 private struct PopoverHost: View {
     @ObservedObject var model: AppModel
     let setup: () -> Void
+    let setupHelper: () -> Void
     let settings: () -> Void
 
     var body: some View {
-        NightrPopover(status: model.status, error: model.error, helperStatus: model.helperStatus, setupError: model.setupError, command: { model.command($0) },
-                      settings: settings, setup: setup, quit: { model.quit() }, wifiSettings: { DesktopSetup.systemWiFi() })
+        NightrPopover(status: model.status, error: model.error, helperStatus: model.helperState, command: { model.command($0) },
+                      settings: settings, setup: setup, setupHelper: setupHelper,
+                      quit: { model.quit() }, wifiSettings: { DesktopSetup.systemWiFi() })
     }
 }
 #endif

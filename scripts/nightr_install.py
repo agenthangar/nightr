@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Nightr's stdlib package owner/verified-release installer. No source builds.
 
-Shared unchanged with t; acquisition authority is the repository's HTTPS GitHub
+Acquisition authority is the repository's HTTPS GitHub
 release API. The artifact additionally needs Apple Developer ID/notary approval.
-This script never authorizes the power helper or changes enabled intent.
+Updates and repairs preserve enabled intent. Confirmed removal requires Stop.
 """
 from __future__ import annotations
 import argparse
@@ -17,6 +17,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -38,6 +39,9 @@ INSTALL_GUARD = Path("/Library/PrivilegedHelperTools/ai.nightr.installguard")
 
 class InstallError(RuntimeError):
     pass
+
+class CommandInterrupted(InstallError):
+    """The client stopped without proving its transaction is complete."""
 
 class NoPublicRelease(InstallError):
     pass
@@ -83,6 +87,9 @@ def run_passthrough(arguments, *, timeout, env_updates=None):
                        stdout=sys.stderr, stderr=sys.stderr,
                        env={**os.environ, "LC_ALL": "C", **(env_updates or {})})
     except (subprocess.SubprocessError, OSError) as error:
+        if (isinstance(error, subprocess.TimeoutExpired) or
+                isinstance(error, subprocess.CalledProcessError) and (error.returncode < 0 or error.returncode >= 128)):
+            raise CommandInterrupted(f"Command failed: {arguments[0]}: {error}") from error
         raise InstallError(f"Command failed: {arguments[0]}: {error}") from error
 
 
@@ -121,24 +128,33 @@ def write_record(owner, version, team, artifact_sha256=None):
     return record
 
 class PackageLockHandle:
-    def __init__(self, fd, path): self.fd = fd; self.path = path; self.held = False
+    def __init__(self, fd, path, *, identify=False):
+        self.fd = fd
+        self.path = path
+        self.held = False
+        self.identified = identify or path == GLOBAL_LOCK
+
     def acquire(self):
         try:
-            if self.path == GLOBAL_LOCK: fcntl.lockf(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 0, 0, os.SEEK_SET)
+            if self.identified: fcntl.lockf(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 0, 0, os.SEEK_SET)
             else: fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error: raise InstallError("Another user's Nightr installation or update is running") from error
+        except (BlockingIOError, PermissionError) as error:
+            if self.path == CONTROLLER_LOCK and self.identified:
+                raise InstallError("Another Nightr controller is running. Stop it before removing Nightr.") from error
+            raise InstallError("Another user's Nightr installation or update is running") from error
         self.held = True
     def release(self):
         if self.held:
-            if self.path == GLOBAL_LOCK: fcntl.lockf(self.fd, fcntl.LOCK_UN, 0, 0, os.SEEK_SET)
+            if self.identified: fcntl.lockf(self.fd, fcntl.LOCK_UN, 0, 0, os.SEEK_SET)
             else: fcntl.flock(self.fd, fcntl.LOCK_UN)
             self.held = False
 
 @contextlib.contextmanager
-def global_installation_lock(*, required=False, path=None):
+def global_installation_lock(*, required=False, path=None, identify=False):
     path = GLOBAL_LOCK if path is None else path
-    # The signed root-owned package installs this readable advisory lock. Users
-    # can flock a read-only descriptor; nobody can replace its protected entry.
+    # On Darwin a POSIX write lock excludes a controller's shared flock and,
+    # unlike an exclusive flock, identifies the coordinator to F_GETLK. Avoid
+    # opening the inode again in this process until the claim is released.
     if not path.exists() and not path.is_symlink():
         if required: raise InstallError("The machine package lock is missing; repair the signed Nightr.pkg installation")
         yield False
@@ -149,12 +165,12 @@ def global_installation_lock(*, required=False, path=None):
         if metadata.st_uid != 0 or metadata.st_mode & 0o022 or stat.S_ISLNK(metadata.st_mode):
             raise InstallError("Unsafe machine package lock directory")
         current = current.parent
-    fd = os.open(path, (os.O_RDWR if path == GLOBAL_LOCK else os.O_RDONLY) | os.O_NOFOLLOW)
+    fd = os.open(path, (os.O_RDWR if identify or path == GLOBAL_LOCK else os.O_RDONLY) | os.O_NOFOLLOW)
     try:
         metadata = os.fstat(fd)
         if metadata.st_uid != 0 or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_IMODE(metadata.st_mode) != 0o666:
             raise InstallError("Unsafe machine package lock")
-        handle = PackageLockHandle(fd, path)
+        handle = PackageLockHandle(fd, path, identify=identify)
         handle.acquire()
         try: yield handle
         finally: handle.release()
@@ -291,7 +307,7 @@ def download_verified_package(manifest, directory):
         raise InstallError("Release checksum mismatch; nothing was installed")
     return dmg
 
-def cache_artifact(source, version):
+def cache_artifact(source, version, *, expected_digest=None):
     cache = state_directory() / "packages"
     cache.mkdir(mode=0o700, exist_ok=True)
     if cache.is_symlink() or cache.stat().st_uid != os.getuid(): raise InstallError("Unsafe package cache")
@@ -301,6 +317,8 @@ def cache_artifact(source, version):
     try:
         with source.open("rb") as input_file, os.fdopen(fd, "wb") as output:
             shutil.copyfileobj(input_file, output); output.flush(); os.fsync(output.fileno())
+        if expected_digest is not None and _sha256(Path(temporary)) != expected_digest:
+            raise InstallError("The signed repair image changed before the package could be cached.")
         os.replace(temporary, cached)
     finally:
         with contextlib.suppress(FileNotFoundError): os.unlink(temporary)
@@ -335,23 +353,89 @@ def check_owned_link():
     if (link.exists() or link.is_symlink()) and (not link.is_symlink() or os.readlink(link) != "/Applications/Nightr.app/Contents/MacOS/nightr"):
         raise InstallError("/usr/local/bin/nightr belongs to another installation; it was preserved")
 
-def install_pkg(path):
+def install_pkg(path, *, preauthorized=False):
     phase("Installing Nightr...")
     arguments = ["/usr/sbin/installer", "-pkg", str(path), "-target", "/"]
     if os.geteuid() != 0:
         if not sys.stdin.isatty():
             raise InstallError("Administrator authorization is required; run the downloaded signed Nightr.pkg interactively, then nightr setup")
-        arguments = ["/usr/bin/sudo", "--", *arguments]
-    try: subprocess.run(arguments, check=True, timeout=180, stdout=sys.stderr, stderr=sys.stderr)
-    except (subprocess.SubprocessError, OSError) as error: raise InstallError("The signed package installation failed") from error
+        arguments = ["/usr/bin/sudo", *(["-n"] if preauthorized else []), "--", *arguments]
+    try: run_passthrough(arguments, timeout=180)
+    except CommandInterrupted: raise
+    except InstallError as error: raise InstallError("The signed package installation failed") from error
 
 def coordinate(action):
-    run([APP / "Contents/MacOS/nightr-native", "package", action], timeout=30)
+    # Budget for the maintenance child (28s), the initial and final managed
+    # status replies (11s each), 15s of bootstrap and visible app recovery.
+    command = [APP / "Contents/MacOS/nightr-native", "package", action]
+    if action != "finish-update":
+        run(command, timeout=30)
+        return
+    # The replacement CLI can also be invoked by a running 0.1.5 installer,
+    # whose fixed 30-second deadline requires a shorter maintenance attempt.
+    output = run(command, timeout=90, env_updates={"NIGHTR_FINISH_UPDATE_SECONDS": "90"})
+    if output and output.strip():
+        phase(output.strip())
+
+def authorize_package(*, require_reuse=False):
+    if not sys.stdin.isatty():
+        raise InstallError("Administrator authorization is required; run this command in an interactive terminal")
+    phase("Administrator approval required. Terminal hides what you type.")
+    try:
+        run_passthrough(["/usr/bin/sudo", "-v"], timeout=180)
+    except KeyboardInterrupt as error:
+        raise InstallError("Administrator authorization was cancelled") from error
+    except InstallError as error:
+        raise InstallError("Administrator approval failed. Nothing changed.") from error
+    if require_reuse:
+        # Repair and removal use only noninteractive privileged steps after
+        # shutdown. A successful interactive validation can expire immediately.
+        try:
+            run(["/usr/bin/sudo", "-n", "-v"], timeout=15)
+        except InstallError as error:
+            raise InstallError("Nightr could not reuse administrator approval. Protection has not been stopped. "
+                               "Ask your administrator whether sudo permits repeated commands in this Terminal "
+                               "session before retrying.") from error
+
+@contextlib.contextmanager
+def prepare_update(post, record, *, brew=None, repair=None):
+    # CLI, Settings and Homebrew must all reach the same authorization gate
+    # before telling the live controller to release protection.
+    if repair:
+        repair.revalidate()
+    elif os.geteuid() != 0:
+        authorize_package()
+    prepared = False
+    try:
+        coordinate("prepare-update")
+        prepared = True
+        yield  # Acquire controller exclusion and stage a request, never start an installer here.
+    except (Exception, KeyboardInterrupt) as original:
+        # No package mutation has started. The machine update lock still bars
+        # new owners. Never infer a safe restart from a lost reply or user record.
+        try:
+            assert_no_marker()
+            actual = verify_installed_receipt(record["teamID"])
+            if actual != record["version"]:
+                raise InstallError("The installed version changed during preparation")
+            if repair:
+                repair.check_owner()
+            elif brew:
+                verify_homebrew_receipt(brew, actual)
+            elif homebrew_receipt(known_direct=True):
+                raise InstallError("The installation now belongs to Homebrew")
+            if not prepared:
+                coordinate("check-update-recovery")
+        except Exception as recovery:
+            raise InstallError(f"Update preparation failed; could not confirm a safe restart. Check Nightr status. {recovery}") from original
+        post.append("finish-update")
+        raise
 
 # Becomes true only after the reviewed PKG-only template is accepted.
 HOMEBREW_CONTRACT_VERIFIED = True
 HOMEBREW_TAP = "agenthangar/tap"
 HOMEBREW_CASK = f"{HOMEBREW_TAP}/nightr"
+STANDARD_CASKS = (Path("/opt/homebrew/Caskroom/nightr"), Path("/usr/local/Caskroom/nightr"))
 HOMEBREW_POLICY = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_FROM_API": "1"}
 AUDITED_CASK_TEMPLATE = 'cask "nightr" do\n  version "{{VERSION}}"\n  sha256 "{{SHA256}}"\n\n  url "https://github.com/agenthangar/nightr/releases/download/v#{version}/Nightr-#{version}-universal.dmg"\n  name "Nightr"\n  desc "Keep a Mac awake for coding-agent work"\n  homepage "https://nightr.ai"\n  depends_on macos: ">= :ventura"\n\n  pkg "Nightr.pkg"\nend\n'
 
@@ -362,26 +446,60 @@ def homebrew_cask_directory(brew):
     return Path(lines[0]) / "nightr"
 
 
+def existing_cask_entries(paths):
+    # lstat counts dangling links and incomplete cask entries too. Check every
+    # distinct prefix before deciding whether ownership is safe to infer.
+    found = []
+    for path in dict.fromkeys(paths):
+        try: path.lstat()
+        except FileNotFoundError: continue
+        except OSError as error:
+            raise InstallError("Homebrew receipt locations could not be checked; installation ownership remains unknown") from error
+        found.append(path)
+    return found
+
+
+def selected_cask_present(directory):
+    # Use the same paths for initial ownership, receipt verification after a
+    # handoff, and revalidation while brew may no longer be queried.
+    paths = (directory, *STANDARD_CASKS) if directory is not None else STANDARD_CASKS
+    found = existing_cask_entries(paths)
+    if len(found) > 1:
+        raise InstallError("Homebrew ownership is ambiguous across multiple Caskroom prefixes; installation ownership is unresolved")
+    if found and found[0] != directory:
+        raise InstallError("Homebrew ownership is unresolved. Check the installed cask and brew on PATH.")
+    return bool(found)
+
+
 def homebrew_receipt(brew=None, *, known_direct=False):
     brew = brew or shutil.which("brew")
     if not brew:
         if not known_direct:
             raise InstallError("Homebrew ownership is unknown because its receipt query is unavailable. If this app was installed directly and no custom-prefix Homebrew owns it, use nightr setup --direct-updates")
-        for path in [Path("/opt/homebrew/Caskroom/nightr"), Path("/usr/local/Caskroom/nightr")]:
-            try: path.lstat()
-            except FileNotFoundError: continue
-            except OSError as error: raise InstallError("Homebrew receipt locations could not be checked; installation ownership remains unknown") from error
-            else: return True
-        return False
+        # Without brew any receipt prevents a direct ownership claim.
+        return bool(existing_cask_entries(STANDARD_CASKS))
     try:
         directory = homebrew_cask_directory(brew)
-        # Any entry for the token, even an incomplete receipt or dangling link,
-        # blocks a direct ownership claim.
-        try: directory.lstat()
-        except FileNotFoundError: return False
     except (InstallError, OSError) as error:
         raise InstallError("Homebrew ownership could not be checked; repair Homebrew before adopting or replacing the installed app") from error
-    return True
+    return selected_cask_present(directory)
+
+
+def audit_cask(source):
+    version = re.search(r'^  version "(0\.[0-9]+\.[0-9]+)"$', source, re.MULTILINE)
+    digest = re.search(r'^  sha256 "([0-9a-f]{64})"$', source, re.MULTILINE)
+    if not version or not digest:
+        raise InstallError("Homebrew cask version or checksum differs from the verified release")
+    expected = AUDITED_CASK_TEMPLATE.replace("{{VERSION}}", version[1]).replace("{{SHA256}}", digest[1])
+    if source.rstrip() != expected.rstrip():
+        raise InstallError("Homebrew cask contains unreviewed actions; package ownership was preserved")
+    return version[1], digest[1]
+
+
+def audited_tap_cask(brew):
+    # Read without evaluating Ruby. Keep developer mode local to this subprocess.
+    policy = {**HOMEBREW_POLICY, "HOMEBREW_BAT": "0", "HOMEBREW_DEVELOPER": "1"}
+    return audit_cask(run([brew, "cat", "--cask", HOMEBREW_CASK], env_updates=policy, stdout_only=True))
 
 
 def verified_homebrew_contract(manifest, *, required=True, allow_tap=False):
@@ -399,47 +517,89 @@ def verified_homebrew_contract(manifest, *, required=True, allow_tap=False):
             if not allow_tap: raise InstallError("The reviewed Nightr tap is not installed; use the verified direct package")
             phase("Adding the AgentHangar Homebrew tap...")
             run_passthrough([brew, "tap", HOMEBREW_TAP], timeout=180, env_updates=HOMEBREW_POLICY)
-        # Read the qualified source without evaluating it. Suppress the optional
-        # pager installer and keep developer mode local to this subprocess.
-        source_policy = {**HOMEBREW_POLICY, "HOMEBREW_BAT": "0", "HOMEBREW_DEVELOPER": "1"}
-        source = run([brew, "cat", "--cask", HOMEBREW_CASK], env_updates=source_policy, stdout_only=True)
-        version = re.search(r'^  version "(0\.[0-9]+\.[0-9]+)"$', source, re.MULTILINE)
-        digest = re.search(r'^  sha256 "([0-9a-f]{64})"$', source, re.MULTILINE)
-        if not version or not digest or version.group(1) != manifest["version"] or digest.group(1) != manifest["asset"]["sha256"]:
+        if audited_tap_cask(brew) != (manifest["version"], manifest["asset"]["sha256"]):
             raise InstallError("Homebrew cask version or checksum differs from the verified release")
-        normalized = source[:version.start(1)] + "{{VERSION}}" + source[version.end(1):]
-        normalized = re.sub(r'^  sha256 "[0-9a-f]{64}"$', '  sha256 "{{SHA256}}"', normalized, flags=re.MULTILINE)
-        if normalized.rstrip() != AUDITED_CASK_TEMPLATE.rstrip(): raise InstallError("Homebrew cask contains unreviewed actions; package ownership was preserved")
         return brew
     except InstallError:
         if required or allow_tap: raise
         return None
 
 
+def read_cask_metadata(path):
+    maximum = 1024 * 1024
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as receipt:
+        info = os.fstat(receipt.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+            raise InstallError("Unsafe Homebrew cask receipt")
+        data = receipt.read(maximum + 1)
+    if len(data) > maximum:
+        raise InstallError("Homebrew cask receipt exceeds its size limit")
+    return data.decode("utf-8")
+
+
 def verify_homebrew_receipt(brew, version):
     directory = homebrew_cask_directory(brew)
+    if not selected_cask_present(directory):
+        raise InstallError("The Nightr cask receipt is missing; repair ownership in Homebrew.")
+    return read_installed_cask(directory, version)[0]
+
+
+def read_installed_cask(directory, version):
     metadata = directory / ".metadata"
     # Use Homebrew's recorded source rather than current cask resolution,
     # which can infer a tap when the installed receipt is missing one.
-    maximum = 1024 * 1024
     try:
         if any(not stat.S_ISDIR(path.lstat().st_mode) for path in (directory, metadata)):
             raise InstallError("Unsafe Homebrew cask metadata")
-        descriptor = os.open(metadata / "INSTALL_RECEIPT.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as receipt:
-            info = os.fstat(receipt.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
-                raise InstallError("Unsafe Homebrew cask receipt")
-            data = receipt.read(maximum + 1)
-        if len(data) > maximum:
-            raise InstallError("Homebrew cask receipt exceeds its size limit")
-        source = json.loads(data)["source"]
+        raw = read_cask_metadata(metadata / "INSTALL_RECEIPT.json")
+        receipt = json.loads(raw)
+        source = receipt["source"]
         if not isinstance(source, dict) or source.get("tap") != HOMEBREW_TAP:
             raise InstallError("The Nightr cask receipt does not identify the AgentHangar tap")
     except (InstallError, OSError, ValueError, TypeError, KeyError) as error:
         raise InstallError(f"The AgentHangar Nightr cask receipt could not be verified; repair ownership in Homebrew. {error}") from error
     if source.get("version") != version:
         raise InstallError("The Homebrew cask receipt version differs from the signed Nightr package")
+    return receipt, raw
+
+
+def removal_receipts(directory, version):
+    """Pin the installed recipe and tab. Audit the current tap separately,
+    before sudo, since Homebrew itself can invalidate cached authorization.
+    """
+    if not HOMEBREW_CONTRACT_VERIFIED:
+        raise InstallError("No approved Homebrew removal contract")
+    receipt, raw = read_installed_cask(directory, version)
+    if receipt.get("uninstall_artifacts") not in (None, []) or receipt.get("uninstall_flight_blocks", False) is not False:
+        raise InstallError("Homebrew recorded unexpected removal actions")
+    metadata = directory / ".metadata"
+    # Reject ambiguous histories rather than guessing which version a given
+    # Homebrew release will prefer. Never evaluate an installed Ruby recipe.
+    versions = [p for p in metadata.iterdir() if p.is_symlink() or p.is_dir()]
+    if versions != [metadata / version] or versions[0].is_symlink():
+        raise InstallError("Ambiguous Homebrew installed cask versions")
+    stamps = list(versions[0].iterdir())
+    if len(stamps) != 1 or not stat.S_ISDIR(stamps[0].lstat().st_mode):
+        raise InstallError("Ambiguous Homebrew installed cask history")
+    recipes = stamps[0] / "Casks"
+    if not stat.S_ISDIR(recipes.lstat().st_mode):
+        raise InstallError("Unsafe Homebrew installed recipe directory")
+    paths = list(recipes.iterdir())
+    if len(paths) != 1 or paths[0].name not in ("nightr.json", "nightr.internal.json", "nightr.rb"):
+        raise InstallError("Unrecognized Homebrew installed recipe")
+    source = read_cask_metadata(paths[0])
+    if paths[0].suffix == ".rb":
+        if audit_cask(source)[0] != version:
+            raise InstallError("Installed Homebrew recipe version differs from the package")
+    else:
+        # Current Homebrew records only the uninstall artifacts for this cask.
+        recorded = json.loads(source)
+        if (not isinstance(recorded, dict) or set(recorded) - {"version", "artifacts", "url_specs"}
+                or recorded.get("version", version) != version or recorded.get("artifacts") != []
+                or recorded.get("url_specs", {}) not in ({}, {"only_path": "Nightr.pkg"})):
+            raise InstallError("Unreviewed Homebrew installed removal actions")
+    return raw, paths[0], source
 
 
 def verify_installed_receipt(team):
@@ -464,48 +624,47 @@ def adopt_homebrew(manifest, existing, brew):
 
 def brew_transaction(mode, manifest, global_handle, post, existing, *, brew=None):
     brew = brew or verified_homebrew_contract(manifest)
+    if global_handle and not isinstance(global_handle, PackageLockHandle):
+        raise InstallError("Homebrew updates require the machine transaction coordinator")
     if existing:
-        coordinate("prepare-update"); post.append("finish-update")
-        with global_installation_lock(required=True, path=CONTROLLER_LOCK): pass
-    if global_handle:
-        if not isinstance(global_handle, PackageLockHandle): raise InstallError("Homebrew updates require the machine transaction coordinator")
-        global_handle.release()
+        with prepare_update(post, existing, brew=brew):
+            with global_installation_lock(required=True, path=CONTROLLER_LOCK): pass
+    if global_handle: global_handle.release()
     failure = None
     try:
         phase("Installing Nightr with Homebrew...")
         install_policy = {**HOMEBREW_POLICY, "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1"}
-        run_passthrough([brew, "upgrade" if existing else "install", "--cask", HOMEBREW_CASK], timeout=600, env_updates=install_policy)
+        action = "upgrade" if existing else "install"
+        run_passthrough([brew, action, "--cask", HOMEBREW_CASK], timeout=600, env_updates=install_policy)
     except BaseException as error: failure = error
     # The audited cask mutates payload only through its guarded PKG. Every exit
     # reacquires the machine gate; no Python rollback or foreign marker clearing.
-    try:
-        reacquire = contextlib.nullcontext(global_handle) if global_handle else global_installation_lock(required=True)
-        if global_handle: global_handle.acquire()
-        with reacquire:
-            assert_no_marker()
-            actual = verify_installed_receipt(manifest["teamID"])
-            verify_homebrew_receipt(brew, actual)
-            result = write_record("homebrew", actual, manifest["teamID"])
-    except BaseException:
-        post.clear()
-        raise
-    if failure:
-        if isinstance(failure, Exception): raise failure
-        post.clear(); raise InstallError("Homebrew was interrupted; the installed package was verified and protection remains stopped")
+    reacquire = contextlib.nullcontext(global_handle) if global_handle else global_installation_lock(required=True)
+    if global_handle: global_handle.acquire()
+    with reacquire:
+        assert_no_marker()
+        actual = verify_installed_receipt(manifest["teamID"])
+        verify_homebrew_receipt(brew, actual)
+        # A timeout or signal may leave an installer about to enter PackageKit.
+        # An unchanged receipt at this instant cannot authorize a restart.
+        if failure and (isinstance(failure, CommandInterrupted) or not isinstance(failure, Exception)):
+            raise InstallError("Homebrew was interrupted; protection remains stopped. Check package and protection status before retrying.") from failure
+        if actual != manifest["version"] and (not existing or actual != existing["version"]):
+            raise InstallError("Homebrew installed an unexpected version; check package ownership and protection status before retrying.")
+        result = write_record("homebrew", actual, manifest["teamID"])
+    if existing: post.append("finish-update")
+    if failure: raise failure
     if actual != manifest["version"]: raise InstallError("Homebrew kept a different verified version; check the tap before retrying")
     return result
 
 def refreshed_record(record, manifest, directory):
-    actual = verify_app(APP, record["teamID"])
-    verify_installed_root(); version_key(actual)
+    actual = verify_installed_receipt(record["teamID"])
     if actual == record["version"]: return record
     # Another user may have updated this machine. Never drive the new controller
     # or choose rollback from stale per-user metadata.
     if record["owner"] == "homebrew":
         if not homebrew_receipt(): raise InstallError("Homebrew receipt is missing; repair package ownership")
         return write_record("homebrew", actual, record["teamID"])
-    receipt = plistlib.loads(run(["/usr/sbin/pkgutil", "--pkg-info-plist", "ai.nightr.package"]).encode())
-    if receipt.get("pkg-version") != actual: raise InstallError("Installed version and package receipt differ")
     prior_manifest = manifest
     if actual != manifest["version"]:
         path = directory / "installed-manifest.json"
@@ -521,6 +680,10 @@ def refreshed_record(record, manifest, directory):
     return write_record("direct", actual, record["teamID"], _sha256(cached))
 
 def assert_no_marker():
+    for name in ("uninstall-transaction.json", "uninstall-completed.json"):
+        try: ROOT_MARKER.with_name(name).lstat()
+        except FileNotFoundError: continue
+        raise InstallError(f"Nightr removal is incomplete. If the installed guard remains, run sudo {INSTALL_GUARD} uninstall. Otherwise open the signed Nightr.pkg.")
     try: ROOT_MARKER.lstat()
     except FileNotFoundError: return
     raise InstallError("A protected package transaction is pending; let installation finish, or reboot before repairing with its signed Nightr.pkg")
@@ -559,7 +722,7 @@ def write_install_request(transaction, package, version, original_version, team,
     finally:
         with contextlib.suppress(FileNotFoundError): os.unlink(name)
 
-def finish_install_transaction(transaction, team, *, operation="finish"):
+def finish_install_transaction(transaction, team, *, operation="finish", preauthorized=False):
     phase("Finishing Nightr installation..." if operation == "finish" else "Checking verified rollback readiness...")
     current = INSTALL_GUARD
     while current != Path("/"):
@@ -571,17 +734,27 @@ def finish_install_transaction(transaction, team, *, operation="finish"):
     arguments = [str(INSTALL_GUARD), operation, str(transaction)]
     if os.geteuid() != 0:
         if not sys.stdin.isatty(): raise InstallError("Administrator authorization is needed to finish the verified package transaction")
-        arguments = ["/usr/bin/sudo", "--", *arguments]
+        arguments = ["/usr/bin/sudo", *(["-n"] if preauthorized else []), "--", *arguments]
     try: subprocess.run(arguments, check=True, timeout=30, stdout=sys.stderr, stderr=sys.stderr)
     except (subprocess.SubprocessError, OSError) as error: raise InstallError("The protected package transaction remains pending; reboot before repairing with its signed Nightr.pkg") from error
     if operation == "finish":
         with contextlib.suppress(FileNotFoundError): (state_directory() / "install-request.json").unlink()
 
 
+def interrupted_removal_guidance(version):
+    return ("If removal was interrupted and the app and guard are gone, restore the signed Nightr.pkg "
+            f"for {version} with the command-line installer. Then run nightr uninstall as the original user "
+            "and confirm the same owner and version to finish receipt cleanup.")
+
+
 def perform(mode, manifest, directory, *, global_lock_held=True, resume_after_unlock=None, homebrew_only=False, staged=None):
     post = resume_after_unlock if resume_after_unlock is not None else []
+    post.clear()
     record = read_record()
     exists = APP.exists() or APP.is_symlink()
+    if mode == "install" and not exists and record and (homebrew_only or record["owner"] == "homebrew"):
+        raise InstallError("The app is missing but an ownership record remains. " +
+                           interrupted_removal_guidance(record["version"]))
     if homebrew_only and (exists or record):
         raise InstallError("A Nightr installation or ownership record already exists; use nightr update or repair the existing installation")
     if mode == "update" and not exists:
@@ -593,7 +766,7 @@ def perform(mode, manifest, directory, *, global_lock_held=True, resume_after_un
         brew = verified_homebrew_contract(manifest)
         record = adopt_homebrew(manifest, record, brew)
         if version_key(record["version"]) >= version_key(manifest["version"]): return record
-        return brew_transaction(mode, manifest, global_lock_held, post, True, brew=brew)
+        return brew_transaction(mode, manifest, global_lock_held, post, record, brew=brew)
     if not exists and not record and mode == "install":
         if homebrew_only:
             assert_no_marker()
@@ -614,28 +787,59 @@ def perform(mode, manifest, directory, *, global_lock_held=True, resume_after_un
         if version_key(record["version"]) >= version_key(manifest["version"]): return record
     check_owned_link()
     dmg = staged if staged is not None else download_verified_package(manifest, directory)
+    return install_verified_package(manifest, directory, dmg, record if exists else None, global_lock_held, post)
+
+
+def install_verified_package(manifest, directory, dmg, record, managed, post, *, repair=None):
+    """One guarded PackageKit path, including exact-version Homebrew repair."""
     transaction = uuid.uuid4()
-    managed = global_lock_held
+    authorized = {"preauthorized": True} if repair else {}
+
+    def commit_owner(image, release):
+        if repair:
+            repair.verify_replacement()
+            if repair.brew:
+                return write_record("homebrew", repair.version, repair.team)
+            # On both replacement and rollback the exact verified image is
+            # the only acceptable future rollback source. Pin the approved
+            # digest, never a value inferred from a mutable cache path.
+            digest = manifest["asset"]["sha256"]
+            cache_artifact(image, repair.version, expected_digest=digest)
+            return write_record("direct", repair.version, repair.team, digest)
+        cached = cache_artifact(image, release["version"])
+        return write_record("direct", release["version"], release["teamID"], _sha256(cached))
+
     with mounted_dmg(dmg, directory) as mount:
         verify_app(mount / "Nightr.app", manifest["teamID"], manifest["version"])
         package = mount / "Nightr.pkg"; verify_package(package, manifest["teamID"])
         cache = state_directory() / "packages"; cache.mkdir(mode=0o700, exist_ok=True)
         if cache.is_symlink() or cache.stat().st_uid != os.getuid(): raise InstallError("Unsafe package cache")
         previous = None
-        if exists:
-            previous = cache / ("Nightr-" + record["version"] + "-universal.dmg")
+        if record:
+            # Repair uses the verified exact-version image for both operations,
+            # including when a manual installation has no cached rollback.
+            previous = dmg if repair else cache / ("Nightr-" + record["version"] + "-universal.dmg")
             if previous.is_symlink() or not previous.is_file() or _sha256(previous) != record.get("artifactSHA256"):
                 raise InstallError("The prior signed installer needed for rollback is unavailable; repair from its original release before updating")
-            with mounted_dmg(previous, directory) as prior_mount:
-                verify_app(prior_mount / "Nightr.app", record["teamID"], record["version"])
-                verify_package(prior_mount / "Nightr.pkg", record["teamID"])
-            coordinate("prepare-update"); post.append("finish-update")
-        controller_guard = global_installation_lock(required=True, path=CONTROLLER_LOCK) if managed else contextlib.nullcontext()
-        with controller_guard:
+            if not repair:
+                with mounted_dmg(previous, directory) as prior_mount:
+                    verify_app(prior_mount / "Nightr.app", record["teamID"], record["version"])
+                    verify_package(prior_mount / "Nightr.pkg", record["teamID"])
+        with contextlib.ExitStack() as locks:
+            if repair:
+                phase(f"Verified the signed {repair.version} package for repair.")
+                authorize_package(require_reuse=True)
+                managed = locks.enter_context(global_installation_lock(required=True))
+            with prepare_update(post, record, repair=repair) if previous else contextlib.nullcontext():
+                if managed:
+                    locks.enter_context(global_installation_lock(required=True, path=CONTROLLER_LOCK))
+                    if repair: repair.revalidate()
+                    write_install_request(transaction, package, manifest["version"], record["version"] if record else None, manifest["teamID"])
+            # From here PackageKit may still be running even if its client exits.
+            # Only a verified finish (including rollback) permits a restart.
             committed = False
             try:
-                if managed: write_install_request(transaction, package, manifest["version"], record["version"] if record else None, manifest["teamID"])
-                install_pkg(package)
+                install_pkg(package, **authorized)
                 # Fresh installs have no machine lock until the signed preinstall
                 # creates it. Reacquire and verify the actual installed package.
                 update_guard = contextlib.nullcontext(True) if managed else global_installation_lock(required=True)
@@ -644,32 +848,45 @@ def perform(mode, manifest, directory, *, global_lock_held=True, resume_after_un
                     if not managed: assert_no_marker()
                     receipt = plistlib.loads(run(["/usr/sbin/pkgutil", "--pkg-info-plist", "ai.nightr.package"]).encode())
                     if receipt.get("pkg-version") != manifest["version"]: raise InstallError("Installed package receipt differs from the release")
-                    cached = cache_artifact(dmg, manifest["version"])
-                    result = write_record("direct", manifest["version"], manifest["teamID"], _sha256(cached))
+                    result = commit_owner(dmg, manifest)
                     committed = True
-                    if managed: finish_install_transaction(transaction, manifest["teamID"])
+                    if managed: finish_install_transaction(transaction, manifest["teamID"], **authorized)
+                    if previous: post.append("finish-update")
                     return result
+            except CommandInterrupted as error:
+                raise InstallError("Installer interrupted. Protection remains stopped. Check package status; if a transaction is pending, reboot before opening the signed Nightr.pkg.") from error
             except Exception as original:
                 if committed:
-                    post.clear()
                     raise InstallError(f"The signed package and metadata were committed, but its protected transaction could not finish; protection remains stopped. {original}") from original
                 if previous:
+                    if repair and not os.path.lexists(ROOT_MARKER):
+                        # An ordinary preinstall refusal can safely resume only
+                        # the original, unchanged package. Never infer this from
+                        # a matching version alone or a timed-out installer.
+                        repair.revalidate()
+                        coordinate("check-update-recovery")
+                        (state_directory() / "install-request.json").unlink(missing_ok=True)
+                        post.append("finish-update")
+                        raise InstallError(f"Repair failed before package replacement. {original}") from original
                     try:
-                        finish_install_transaction(transaction, record["teamID"], operation="rollback-ready")
+                        finish_install_transaction(transaction, record["teamID"], operation="rollback-ready", **authorized)
+                        if repair: repair.verify_owner_receipts()
                         if _sha256(previous) != record["artifactSHA256"]: raise InstallError("Rollback image checksum changed")
-                        with mounted_dmg(previous, directory) as prior_mount:
+                        prior = contextlib.nullcontext(mount) if repair else mounted_dmg(previous, directory)
+                        with prior as prior_mount:
                             verify_app(prior_mount / "Nightr.app", record["teamID"], record["version"])
                             verify_package(prior_mount / "Nightr.pkg", record["teamID"])
                             write_install_request(transaction, prior_mount / "Nightr.pkg", record["version"], record["version"], record["teamID"], "rollback")
-                            install_pkg(prior_mount / "Nightr.pkg")
-                        verify_app(APP, record["teamID"], record["version"]); verify_installed_root()
-                        write_record("direct", record["version"], record["teamID"], record["artifactSHA256"])
-                        finish_install_transaction(transaction, record["teamID"])
+                            install_pkg(prior_mount / "Nightr.pkg", **authorized)
+                        if verify_installed_receipt(record["teamID"]) != record["version"]:
+                            raise InstallError("The installed package does not match the rollback version")
+                        if repair: commit_owner(previous, record)
+                        else: write_record("direct", record["version"], record["teamID"], record["artifactSHA256"])
+                        finish_install_transaction(transaction, record["teamID"], **authorized)
                     except Exception as rollback:
-                        post.clear()
                         raise InstallError(f"Update could not roll back safely; protection remains stopped. If a package transaction is pending, reboot before repairing or reinstalling its signed package. Update: {original}; rollback: {rollback}") from original
+                    post.append("finish-update")
                     raise InstallError(f"Update failed and the previous signed version was restored: {original}") from original
-                post.clear()
                 raise
 
 def version_key(value):
@@ -813,8 +1030,6 @@ def desktop_update(manifest, directory, global_locked, post):
     if version_key(installed) >= version_key(manifest["version"]):
         raise InstallError("This update is already installed. Open the installed Nightr app.")
     image = desktop_image(manifest, owner, directory)
-    # Prompt while protection is still running. Cancellation never quiesces it.
-    run_passthrough(["/usr/bin/sudo", "-v"], timeout=180)
     result = perform("update", manifest, directory, global_lock_held=global_locked,
                      resume_after_unlock=post, staged=image if owner == "direct" else None)
     with contextlib.suppress(OSError, InstallError):
@@ -824,9 +1039,222 @@ def desktop_update(manifest, directory, global_locked, post):
     return result
 
 
+class InstalledPackage:
+    """One verified owner and app identity, pinned before interactive consent."""
+    def __init__(self, *, removing=False):
+        if os.geteuid() == 0 or not sys.stdin.isatty():
+            raise InstallError("Run this command from your own macOS account in an interactive Terminal.")
+        assert_no_marker()
+        try: self.identity = APP.lstat()
+        except FileNotFoundError:
+            raise InstallError("Nightr is not installed. Open the signed Nightr.pkg or use brew install --cask agenthangar/tap/nightr.") from None
+        self.team = desktop_team()
+        self.record = read_record()
+        self.version = verify_installed_receipt(self.team)
+        self.installed_at = self.package_time()
+        brew = shutil.which("brew")
+        self.cask = homebrew_cask_directory(brew) if brew else None
+        self.brew = str(Path(brew).resolve()) if self.has_cask() else None
+        self.owner = "homebrew" if self.brew else "direct"
+        if self.record and (self.record["teamID"], self.record["version"], self.record["owner"]) != (self.team, self.version, self.owner):
+            if (self.record["teamID"] == self.team and self.record["owner"] == self.owner
+                    and version_key(self.record["version"]) < version_key(self.version)):
+                if self.brew:
+                    read_installed_cask(self.cask, self.version)
+                    refresh = "Run nightr update to refresh the Homebrew record. This may upgrade Nightr."
+                else:
+                    refresh = "Run nightr setup --direct-updates to refresh the signed package record."
+                raise InstallError(f"This account records Nightr {self.record['version']}, "
+                                   f"but {self.version} is installed. {refresh} Check the version before retrying.")
+            raise InstallError("Recorded and installed Nightr ownership or versions disagree. Check the installation receipts before retrying.")
+        if not self.record and not brew:
+            # A custom-prefix cask cannot be ruled out from PATH alone.
+            phase("Did you install Nightr directly with Nightr.pkg? Type yes to confirm, or press Return to cancel.")
+            if sys.stdin.readline().strip().lower() != "yes":
+                raise InstallError("Cancelled. Nothing changed.")
+        if self.brew:
+            self.receipts = removal_receipts(self.cask, self.version)
+            if removing:
+                if not all(os.access(path, os.W_OK | os.X_OK) for path in (self.cask.parent, self.cask, self.cask / ".metadata")):
+                    raise InstallError("Homebrew cannot remove this account’s cask receipt. Check Caskroom permissions first.")
+                audited_tap_cask(self.brew)
+        self.check_owner()
+        phase(f"Nightr {self.version} · {'Homebrew' if self.brew else 'signed package'}")
+
+    def has_cask(self):
+        # Pin the paths while brew can still be queried. No brew subprocess
+        # between authorization and the last privileged operation.
+        return selected_cask_present(self.cask)
+
+    def package_time(self):
+        receipt = plistlib.loads(run(["/usr/sbin/pkgutil", "--pkg-info-plist", "ai.nightr.package"]).encode())
+        stamp = receipt.get("install-time")
+        if receipt.get("pkg-version") != self.version or type(stamp) is not int or stamp <= 0:
+            raise InstallError("Could not verify the installed package receipt and installation time.")
+        return stamp
+
+    def verify_owner_receipts(self):
+        if (read_record() != self.record or self.has_cask() != bool(self.brew)
+                or self.brew and removal_receipts(self.cask, self.version) != self.receipts):
+            raise InstallError("The installation owner or Homebrew receipt changed. Check the current package.")
+
+    def check_owner(self):
+        assert_no_marker()
+        check_owned_link()
+        self.verify_owner_receipts()
+        if not os.path.samestat(self.identity, APP.lstat()) or self.package_time() != self.installed_at:
+            raise InstallError("The installation changed. Retry to review the current package.")
+
+    def revalidate(self):
+        if verify_installed_receipt(self.team) != self.version:
+            raise InstallError("The installed version changed. Retry to review the current package.")
+        self.check_owner()
+
+    def verify_replacement(self):
+        self.verify_owner_receipts()
+        check_owned_link()
+        if verify_installed_receipt(self.team) != self.version or self.package_time() <= self.installed_at:
+            raise InstallError("Could not confirm same-version package replacement.")
+
+    def confirmation(self):
+        return [self.version, str(self.identity.st_dev % (1 << 64)), str(self.identity.st_ino)]
+
+
+def reinstall_package(directory, post):
+    installed = InstalledPackage()
+    version = installed.version
+    path = directory / "installed-release.json"
+    download(f"https://github.com/{REPOSITORY}/releases/download/v{version}/nightr-release.json", path, 1024 * 1024)
+    manifest = validate_manifest(json.loads(path.read_text()))
+    if manifest["version"] != version or manifest["teamID"] != installed.team:
+        raise InstallError("The installed package and published release disagree")
+    record = {"owner": installed.owner, "version": version, "teamID": installed.team}
+    asset = manifest["asset"]
+    if installed.record and installed.record.get("artifactSHA256", asset["sha256"]) != asset["sha256"]:
+        raise InstallError("The recorded and published repair checksums differ")
+    record["artifactSHA256"] = asset["sha256"]
+    if installed.brew:
+        # brew reinstall purges its receipt *before* PackageKit runs and
+        # follows the tap's current version. Fetch only the audited exact DMG.
+        image = desktop_image(manifest, "homebrew", directory, allow_download=True)
+    else:
+        image = state_directory() / "packages" / asset["name"]
+        if (image.parent.is_symlink() or image.is_symlink() or not image.is_file()
+                or image.stat().st_size != asset["size"] or _sha256(image) != asset["sha256"]):
+            image = download_verified_package(manifest, directory)
+    installed.check_owner()
+    return install_verified_package(manifest, directory, image, record, False, post, repair=installed)
+
+
+def clear_removed_package_state():
+    # Never recurse through user state. Keep the config, Keychain, runtime
+    # (including durable Stop), login preferences and all unrelated files.
+    directory = state_directory()
+    (directory / "installation.json").unlink(missing_ok=True)
+    if (directory / "pending-update").is_dir():
+        pending = pending_directory()
+        for name in ("manifest.json", "Nightr.dmg"):
+            (pending / name).unlink(missing_ok=True)
+    cache = directory / "packages"
+    if cache.is_dir() and not cache.is_symlink() and cache.stat().st_uid == os.getuid():
+        for item in cache.iterdir():
+            if re.fullmatch(r"Nightr-0\.[0-9]+\.[0-9]+-universal\.dmg", item.name) and stat.S_ISREG(item.lstat().st_mode):
+                item.unlink()
+
+
+def remove_guard(action, *confirmation):
+    run_passthrough(["/usr/bin/sudo", "-n", "--", INSTALL_GUARD, action, *confirmation],
+                    timeout=180 if action == "uninstall" else 60)
+
+
+def finish_removal(installed):
+    assert_no_marker()
+    for path in (APP, INSTALL_GUARD):
+        try: path.lstat()
+        except FileNotFoundError: continue
+        raise InstallError("Package removal did not finish. Check the installed package before retrying.")
+    if "ai.nightr.package" in run(["/usr/sbin/pkgutil", "--pkgs"], stdout_only=True).splitlines():
+        raise InstallError("Nightr’s package receipt was not removed.")
+    if read_record() != installed.record:
+        raise InstallError("The installation owner changed during removal. Check the current package receipts.")
+    # The payload is gone. Even a failed cask cleanup must not leave a stale
+    # per-user owner that blocks a subsequent fresh installation.
+    clear_removed_package_state()
+    if installed.brew:
+        # This version of the cask has no uninstall stanza. Only the signed
+        # guard removes the payload. Homebrew owns its own receipt and staging.
+        try:
+            if (homebrew_cask_directory(installed.brew) != installed.cask or
+                    removal_receipts(installed.cask, installed.version) != installed.receipts):
+                raise InstallError("The installed Homebrew receipt changed.")
+            audited_tap_cask(installed.brew)
+            run_passthrough([installed.brew, "uninstall", "--cask", HOMEBREW_CASK], timeout=600,
+                            env_updates={**HOMEBREW_POLICY, "HOMEBREW_NO_AUTOREMOVE": "1"})
+            if installed.has_cask():
+                raise InstallError("Homebrew still reports Nightr installed. Check whether the cask is pinned.")
+        except (InstallError, OSError, ValueError, KeyboardInterrupt) as error:
+            raise InstallError(f"Nightr was removed. Check the remaining Homebrew record before running brew uninstall --cask {HOMEBREW_CASK}. {error}") from error
+    link = Path("/usr/local/bin/nightr")
+    if link.is_symlink() and os.readlink(link) == str(APP / "Contents/MacOS/nightr"):
+        phase("Your writable /usr/local/bin still contains the Nightr link. To remove it, run rm -i /usr/local/bin/nightr.")
+
+
+def uninstall_package():
+    with user_package_lock():
+        installed = InstalledPackage(removing=True)
+        phase("Verified the installation and its owner.")
+        phase("Remove Nightr and its background services?\nYour settings and saved hotspot credentials will be kept. [y/N]")
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            return {"removed": False, "message": "Cancelled. Nothing changed."}
+        authorize_package(require_reuse=True)
+        installed.revalidate()
+        remove_guard("uninstall-check")
+        with global_installation_lock(required=True):
+            installed.revalidate()
+            phase("Stopping protection and restoring power settings…")
+            stopped = False
+            try:
+                run([APP / "Contents/MacOS/nightr-native", "stop"], timeout=45)
+                stopped = True
+                coordinate("prepare-update")
+            except InstallError as error:
+                cause = error.__cause__
+                if not isinstance(cause, subprocess.CalledProcessError) or cause.returncode != 1:
+                    raise
+                if stopped and cause.stderr == "nightr: controller did not record a clean shutdown\n":
+                    reason = "the controller did not record a clean shutdown"
+                elif re.fullmatch(r"nightr: Unable to confirm power restoration: [^\r\n]+\n", cause.stderr or ""):
+                    reason = "Nightr could not confirm power restoration"
+                else:
+                    raise
+                raise InstallError(
+                    f"Nightr removal was refused because {reason}. "
+                    "If you were using Dim, open the lid. Keep protection Off and reopen Nightr "
+                    "to verify restoration. If the helper needs "
+                    "attention, run nightr setup and finish approval. Once restoration is confirmed, "
+                    "retry nightr uninstall without starting protection.") from error
+            with global_installation_lock(required=True, path=CONTROLLER_LOCK, identify=True):
+                coordinate("close-for-removal")
+                installed.check_owner()
+                remove_guard("uninstall-check-services", *installed.confirmation())
+                phase("Unregistering Nightr services…")
+                coordinate("unregister-services")
+                installed.check_owner()
+                # Never release either machine gate between unregistering the
+                # services and publishing the protected removal marker.
+                phase("Removing the verified Nightr package…\n"
+                      f"If interrupted after staging and the guard remains, run sudo {INSTALL_GUARD} uninstall.\n"
+                      + interrupted_removal_guidance(installed.version))
+                remove_guard("uninstall", *installed.confirmation())
+                finish_removal(installed)
+        fresh = f"Install with brew install --cask {HOMEBREW_CASK}." if installed.brew else "Open Nightr.pkg from the signed DMG to install."
+        return {"removed": True, "owner": installed.owner, "version": installed.version,
+                "message": "Nightr removed. Preferences and saved hotspot credentials kept.\n" + fresh}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "update", "check", "adopt-homebrew", "adopt-direct", "desktop-check", "desktop-stage", "desktop-cached", "desktop-update"])
+    parser.add_argument("action", choices=["install", "update", "reinstall", "uninstall", "check", "adopt-homebrew", "adopt-direct", "desktop-check", "desktop-stage", "desktop-cached", "desktop-update"])
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--homebrew-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--expected-version", help=argparse.SUPPRESS)
@@ -836,19 +1264,28 @@ def main(argv=None):
         if args.homebrew_only and args.action != "install":
             raise InstallError("--homebrew-only requires a fresh install")
         if sys.platform != "darwin": raise InstallError("Nightr packages support macOS 13 or later")
+        if args.action == "uninstall":
+            result = uninstall_package()
+            print(json.dumps(result, sort_keys=True) if args.json else result["message"])
+            return 0
         if args.action in ("desktop-check", "desktop-stage", "desktop-cached"):
             lock = contextlib.nullcontext() if args.action == "desktop-check" else user_package_lock()
             with lock, tempfile.TemporaryDirectory(prefix="nightr-desktop-update-") as temporary:
                 result = desktop_operation(args.action, Path(temporary), args.expected_version)
             print(json.dumps(result))
             return 0
-        lock = contextlib.nullcontext(False) if args.action == "check" else installation_lock()
+        if args.action == "check": lock = contextlib.nullcontext(False)
+        elif args.action == "reinstall": lock = user_package_lock()
+        else: lock = installation_lock()
         with lock as global_locked, tempfile.TemporaryDirectory(prefix="nightr-package-") as temporary:
             directory = Path(temporary)
-            phase("Checking Nightr release...")
-            manifest = latest_manifest(directory)
-            record = read_record()
-            if args.action == "check":
+            if args.action != "reinstall":
+                phase("Checking Nightr release...")
+                manifest = latest_manifest(directory)
+                record = read_record()
+            if args.action == "reinstall":
+                result = reinstall_package(directory, post)
+            elif args.action == "check":
                 result = {"installed": APP.is_dir(), "owner": record["owner"] if record else None,
                           "version": record["version"] if record else None, "availableVersion": manifest["version"],
                           "updateAvailable": bool(record and version_key(record["version"]) < version_key(manifest["version"]))}
@@ -867,10 +1304,11 @@ def main(argv=None):
             try: coordinate("finish-update")
             except Exception as error:
                 raise InstallError(f"Package changes committed, but protection could not resume. Run nightr start after repairing setup: {error}") from error
-            post.clear()
         print(json.dumps(result, sort_keys=True) if args.json else ("Nightr " + str(result.get("version") or "not installed") + " · " + str(result.get("owner") or "unmanaged")))
         return 0
-    except (InstallError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (InstallError, OSError, ValueError, KeyError, TypeError, AttributeError, KeyboardInterrupt) as error:
+        if isinstance(error, KeyboardInterrupt):
+            error = InstallError("Nightr operation interrupted; check package and protection status before retrying")
         if post:
             try: coordinate("finish-update")
             except Exception as resume_error: error = InstallError(f"{error}; protection could not resume: {resume_error}")
@@ -882,5 +1320,13 @@ def main(argv=None):
         else: print(f"nightr: {error}", file=sys.stderr)
         return 1
 
+def interrupt_once(number, frame):
+    # SIG_IGN survives exec, unlike a caught signal. Verification and deferred
+    # restart children stay in our terminal group during cancellation cleanup.
+    signal.signal(number, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGINT, interrupt_once)
     raise SystemExit(main())

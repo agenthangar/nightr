@@ -1,6 +1,7 @@
 import Foundation
 import CoreFoundation
 import NightrCore
+import NightrController
 #if os(macOS)
 import Darwin
 import IOKit
@@ -65,6 +66,21 @@ enum SystemActivityMetrics {
     }
 }
 
+struct ActivitySampler: ControllerActivitySampling {
+    let agents: AgentActivityMonitor
+    let telemetry: ActivityTelemetry
+
+    func snapshot(checkAgentActivity: Bool) async -> (AgentObservation, ActivityObservation) {
+        let agent = await agents.snapshot(enabled: checkAgentActivity)
+        return (agent, await telemetry.snapshot())
+    }
+    func drain() async {
+        async let agentDrain: Void = agents.drain()
+        async let telemetryDrain: Void = telemetry.drain()
+        _ = await (agentDrain, telemetryDrain)
+    }
+}
+
 /// Presentation telemetry never runs in the power/controller actor. Snapshot
 /// requests return cached data immediately and coalesce a single refresh.
 actor ActivityTelemetry {
@@ -72,23 +88,29 @@ actor ActivityTelemetry {
     private var cpu = CPULoad()
     private var lastStart = Date.distantPast
     private var refreshedAt = Date.distantPast
-    private var refreshing = false
+    private var refresh: Task<Void, Never>?
     private let runtimeObserver: LocalRuntimeObserver
     private let metrics: @Sendable () -> (CPUTicks?, Int?)
-    private let mlxIdentity: @Sendable () -> Bool
+    private let mlxIdentity: @Sendable (BoundedProcess) -> Bool
     init(runtimeObserver: LocalRuntimeObserver = LocalRuntimeObserver(),
          metrics: @escaping @Sendable () -> (CPUTicks?, Int?) = { SystemActivityMetrics.read() },
-         mlxIdentity: @escaping @Sendable () -> Bool = { ActivityTelemetry.verifiedMLXListener() }) {
+         mlxIdentity: @escaping @Sendable (BoundedProcess) -> Bool = { ActivityTelemetry.verifiedMLXListener(process: $0) }) {
         self.runtimeObserver = runtimeObserver; self.metrics = metrics; self.mlxIdentity = mlxIdentity
     }
     func snapshot(now: Date = Date()) -> ActivityObservation {
-        if !refreshing && now.timeIntervalSince(lastStart) >= 5 {
-            refreshing = true; lastStart = now
+        if !Task.isCancelled, refresh == nil, now.timeIntervalSince(lastStart) >= 5 {
+            lastStart = now
             let observer = runtimeObserver, metrics = self.metrics, identity = mlxIdentity
-            Task {
-                let measured = await Task.detached(priority: .utility) { (metrics(), identity()) }.value
-                let runtimes = await observer.observe(now: now, mlxListenerVerified: measured.1)
-                complete(metrics: measured.0, runtimes: runtimes, now: now)
+            refresh = Task.detached(priority: .utility) {
+                guard !Task.isCancelled else { return }
+                let load = metrics()
+                let process = BoundedProcess()
+                let listenerVerified = await withTaskCancellationHandler {
+                    !Task.isCancelled && identity(process)
+                } onCancel: { process.cancel() }
+                guard !Task.isCancelled else { return }
+                let runtimes = await observer.observe(now: now, mlxListenerVerified: listenerVerified)
+                await self.complete(metrics: load, runtimes: runtimes, now: now)
             }
         }
         let age = now.timeIntervalSince(refreshedAt)
@@ -96,10 +118,23 @@ actor ActivityTelemetry {
                                    gpuPercent: (0..<15).contains(age) ? cache.gpuPercent : nil,
                                    runtimes: Self.retainingRecent(runtimes: [], previous: cache.runtimes, now: now))
     }
+    func drain() async {
+        cache = ActivityObservation()
+        refreshedAt = .distantPast
+        cpu = CPULoad()
+        lastStart = .distantPast
+        guard let refresh else { return }
+        refresh.cancel()
+        await refresh.value
+        // Another drain may have joined this task and allowed sampling to resume.
+        guard self.refresh == refresh else { return }
+        self.refresh = nil
+    }
     private func complete(metrics: (CPUTicks?, Int?), runtimes: [RuntimeObservation], now: Date) {
+        guard !Task.isCancelled else { return }
         cache = ActivityObservation(cpuPercent: cpu.observe(metrics.0), gpuPercent: metrics.1,
                                     runtimes: Self.retainingRecent(runtimes: runtimes, previous: cache.runtimes, now: now))
-        refreshedAt = now; refreshing = false
+        refreshedAt = now; refresh = nil
     }
     static func retainingRecent(runtimes: [RuntimeObservation], previous: [RuntimeObservation], now: Date) -> [RuntimeObservation] {
         LocalRuntime.allCases.compactMap { runtime in
@@ -112,14 +147,15 @@ actor ActivityTelemetry {
     /// Only an unambiguous executable owning the standard listener permits the
     /// generic MLX model-list API. Python `-m` launches are intentionally unknown:
     /// reading arbitrary command arguments could consume secrets or prompts.
-    static func verifiedMLXListener() -> Bool {
+    static func verifiedMLXListener(process: BoundedProcess) -> Bool {
         #if os(macOS)
-        guard let processes = try? BoundedProcess().run(executable: URL(fileURLWithPath: "/bin/ps"),
-                    arguments: ["-Axo", "pid=,ppid=,comm="], timeout: 0.4) else { return false }
+        guard let processes = try? process.run(executable: URL(fileURLWithPath: "/bin/ps"),
+                     arguments: ["-Axo", "pid=,ppid=,comm="], timeout: 0.4) else { return false }
         let processText = String(decoding: processes, as: UTF8.self)
-        guard AgentActivity.processes(processText).contains(where: { ($0.command as NSString).lastPathComponent == "mlx_lm.server" }),
-              let data = try? BoundedProcess().run(executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
-                    arguments: ["-nP", "-a", "-iTCP:8080", "-sTCP:LISTEN", "-Fp"], timeout: 0.4) else { return false }
+        guard !Task.isCancelled,
+              AgentActivity.processes(processText).contains(where: { ($0.command as NSString).lastPathComponent == "mlx_lm.server" }),
+              let data = try? process.run(executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
+                     arguments: ["-nP", "-a", "-iTCP:8080", "-sTCP:LISTEN", "-Fp"], timeout: 0.4) else { return false }
         return mlxListenerVerified(listeners: String(decoding: data, as: UTF8.self), processes: processText)
         #else
         return false
@@ -140,15 +176,15 @@ struct AgentProbe: Sendable {
 }
 
 actor AgentActivityMonitor {
-    typealias Probe = @Sendable () -> AgentProbe?
+    typealias Probe = @Sendable (BoundedProcess) async -> AgentProbe?
     private var detector = AgentActivity()
     private var observation: AgentObservation = .checking
     private var refreshedAt = Date.distantPast
     private var lastStart = Date.distantPast
-    private var refreshing = false
+    private var refresh: Task<Void, Never>?
     private var discardPending = false
     private let probe: Probe
-    init(probe: @escaping Probe = { AgentActivityMonitor.read() }) { self.probe = probe }
+    init(probe: @escaping Probe = { AgentActivityMonitor.read(process: $0) }) { self.probe = probe }
     func snapshot(enabled: Bool = true, now: Date = Date()) -> AgentObservation {
         guard enabled else {
             // Drop pre-override observations and byte counters before monitoring resumes.
@@ -156,30 +192,45 @@ actor AgentActivityMonitor {
             refreshedAt = .distantPast
             lastStart = .distantPast
             observation = .checking
-            discardPending = refreshing
+            discardPending = refresh != nil
             return .checking
         }
-        if !refreshing && now.timeIntervalSince(lastStart) >= 5 {
-            refreshing = true; lastStart = now
+        if !Task.isCancelled, refresh == nil, now.timeIntervalSince(lastStart) >= 5 {
+            lastStart = now
             let probe = self.probe
-            Task {
-                let result = await Task.detached(priority: .utility) { probe() }.value
-                complete(result, now: now)
+            refresh = Task.detached(priority: .utility) {
+                let process = BoundedProcess()
+                let result = await withTaskCancellationHandler { () -> AgentProbe? in
+                    guard !Task.isCancelled else { return nil }
+                    return await probe(process)
+                } onCancel: { process.cancel() }
+                await self.complete(result, now: now)
             }
         }
         return now.timeIntervalSince(refreshedAt) < 15 ? observation : .checking
     }
+    func drain() async {
+        _ = snapshot(enabled: false)
+        guard let refresh else { return }
+        refresh.cancel()
+        await refresh.value
+        guard self.refresh == refresh else { return }
+        self.refresh = nil
+        discardPending = false
+    }
     private func complete(_ result: AgentProbe?, now: Date) {
-        defer { refreshing = false; discardPending = false }
+        guard !Task.isCancelled else { return }
+        defer { refresh = nil; discardPending = false }
         guard !discardPending, let result else { return }
         observation = detector.observeState(processes: result.processes, assertions: result.assertions,
                                             network: result.network, now: now, catalog: result.catalog)
         refreshedAt = now
     }
-    static func read() -> AgentProbe? {
+    static func read(process: BoundedProcess) -> AgentProbe? {
         #if os(macOS)
         func text(_ path: String, _ arguments: [String]) -> String? {
-            guard let data = try? BoundedProcess().run(executable: URL(fileURLWithPath: path), arguments: arguments, timeout: 3) else { return nil }
+            guard !Task.isCancelled,
+                  let data = try? process.run(executable: URL(fileURLWithPath: path), arguments: arguments, timeout: 3) else { return nil }
             return String(decoding: data, as: UTF8.self)
         }
         guard var processes = text("/bin/ps", ["-Axo", "pid=,ppid=,comm="]),
@@ -189,6 +240,7 @@ actor AgentActivityMonitor {
         if !pidList.isEmpty, let arguments = text("/bin/ps", ["-ww", "-p", pidList, "-o", "pid=,args="]) {
             processes = AgentActivity.resolveInterpreters(processes: processes, arguments: arguments)
         }
+        guard !Task.isCancelled else { return nil }
         let catalog = AgentCatalog.load()
         let network: String
         if let arguments = AgentActivity.networkSampleArguments(processes: processes, catalog: catalog) {

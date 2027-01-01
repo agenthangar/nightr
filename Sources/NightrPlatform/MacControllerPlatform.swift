@@ -1,58 +1,352 @@
-#if os(macOS)
 import Foundation
+import NightrController
+import NightrCore
+import NightrPowerProtocol
+
+package extension PowerReply {
+    var desktopVerification: GUIHelperVerification {
+        guard !restorationBlocked, lease == nil else { return .restorationBlocked }
+        return isCurrentHelper ? .verified : .outdated
+    }
+}
+
+package struct ManagedHelperReadiness: Sendable {
+    package let registrationEnabled: Bool
+    package let restorationBlocked: Bool?
+    var ready: Bool { registrationEnabled && restorationBlocked == false }
+
+    package var setupCheck: (message: String, exitStatus: Int32) {
+        if ready { return ("Nightr setup is ready.", 0) }
+        return ("Nightr setup needs attention. Run `nightr setup` to authorize the power helper.", 1)
+    }
+
+    static func check(enabled: () -> Bool, signedStatus: () async throws -> PowerReply) async -> Self {
+        let notEnabled = Self(registrationEnabled: false, restorationBlocked: nil)
+        guard enabled() else { return notEnabled }
+        guard !Task.isCancelled else { return Self(registrationEnabled: true, restorationBlocked: nil) }
+        let reply = try? await signedStatus()
+        // A reachable daemon can outlive its Service Management registration.
+        guard enabled() else { return notEnabled }
+        let verified = !Task.isCancelled && reply?.isCurrentHelper == true && reply?.lease == nil
+        return Self(registrationEnabled: true, restorationBlocked: verified ? reply?.restorationBlocked : nil)
+    }
+}
+
+struct HelperReadinessCache {
+    private(set) var ready = false
+    private var lastReadAt: TimeInterval = -.infinity
+    private(set) var readingAt: TimeInterval?
+    private(set) var unacknowledgedAcquire: UnacknowledgedPowerAcquire?
+    private var invalidation = 0
+
+    mutating func beginRead(at now: TimeInterval, hasLease: Bool) -> Bool {
+        guard unacknowledgedAcquire == nil, !hasLease, readingAt == nil, now - lastReadAt >= 10 else { return false }
+        readingAt = now
+        lastReadAt = now
+        return true
+    }
+
+    mutating func finishRead(at started: TimeInterval, observation: ManagedHelperReadiness) {
+        guard readingAt == started else { return }
+        readingAt = nil
+        ready = observation.ready
+        if !ready { invalidation += 1 }
+    }
+
+    // The managed request supersedes any older idle probe, including one
+    // that finishes while the new signed status is still in flight.
+    mutating func beginManagedRead(at now: TimeInterval) -> Int {
+        readingAt = nil
+        lastReadAt = now
+        return invalidation
+    }
+
+    // A delayed response must not undo a newer failure or lease transition.
+    mutating func confirmIdleRead(since generation: Int, at now: TimeInterval) -> Bool {
+        guard generation == invalidation, unacknowledgedAcquire == nil else { return false }
+        readingAt = nil
+        lastReadAt = now
+        ready = true
+        return true
+    }
+
+    mutating func observeRegistration(enabled: Bool) {
+        if !enabled {
+            readingAt = nil
+            ready = false
+            invalidation += 1
+        }
+    }
+
+    mutating func acquiredLease(at now: TimeInterval) {
+        // A token is not a new readiness observation. Retire any pending idle read.
+        readingAt = nil
+        lastReadAt = now
+        invalidation += 1
+    }
+
+    mutating func recordFailure(at now: TimeInterval) {
+        readingAt = nil
+        lastReadAt = now
+        ready = false
+        invalidation += 1
+    }
+
+    enum AcquireFailure {
+        case refused(Error)
+        case verifyRestoration
+    }
+
+    @discardableResult mutating func recordAcquireFailure(_ error: Error, at now: TimeInterval) -> AcquireFailure {
+        recordFailure(at: now)
+        let failure = error as NSError
+        // An explicit rejection finished on the helper's serial queue. A
+        // fresh status cannot order itself after an unacknowledged acquire.
+        if failure.domain != "ai.nightr.powerhelper" || failure.code != 1 {
+            unacknowledgedAcquire = UnacknowledgedPowerAcquire()
+        }
+        if let unacknowledgedAcquire { return .refused(unacknowledgedAcquire) }
+        // Both supported helpers return busy before writing a new journal
+        // or changing power. The active lease belongs to a different client.
+        if failure.localizedDescription == String(describing: PowerError.busy) {
+            return .refused(ProtectionFailure.busy)
+        }
+        if failure.localizedDescription == String(describing: PowerError.incompatibleService) {
+            return .refused(ProtectionFailure.setup)
+        }
+        return .verifyRestoration
+    }
+}
+
+struct PowerOwnershipState {
+    private(set) var loss: UUID?
+
+    mutating func observe(_ status: PowerReply) {
+        if let reset = status.ownershipReset { loss = reset }
+    }
+
+    mutating func authorizeAcquire(
+        after status: PowerReply, using authorization: ProtectionAuthorization,
+        battery: () -> BatteryReading
+    ) throws -> (observed: UUID?, helperAcknowledgement: UUID?) {
+        observe(status)
+        try authorization.checkOwnership(loss, battery: battery)
+        guard !status.restorationBlocked, status.lease == nil else { throw ProtectionFailure.helperRestoration }
+        guard status.isCurrentHelper else { throw ProtectionFailure.setup }
+        // Never submit a locally synthesized observation to the daemon.
+        return (loss, status.ownershipReset)
+    }
+
+    mutating func recordLegacyLoss() {
+        if loss == nil { loss = UUID() }
+    }
+
+    mutating func acquired(acknowledging observation: UUID?) {
+        if loss == observation { loss = nil }
+    }
+}
+
+/// The helper can revoke a lease for unknown charge. That can explain a
+/// subsequent stale token, but only a measured low charge can authorize sleep.
+struct LeaseBatteryEvidence {
+    private enum Phase { case active, releasing, cancelledByAC }
+    private var threshold: Int
+    private var pendingThreshold: Int?
+    private(set) var observation = LeaseBatteryObservation.none
+    private var phase = Phase.active
+    private var lowUnderInstalledPolicy: UUID?
+    private(set) var revokedForBattery = false
+    init(threshold: Int) { self.threshold = threshold }
+    mutating func beginRenewal(threshold: Int?) -> UUID? {
+        if let threshold { pendingThreshold = threshold }
+        return lowUnderInstalledPolicy
+    }
+    mutating func acceptRenewal(threshold: Int?, precedingLow: UUID?) {
+        // The helper still owned the token after any pre-dispatch low. That
+        // low cannot explain a future stale token. The reply says nothing
+        // about newer samples or the independent sleep decision for this hold.
+        if lowUnderInstalledPolicy == precedingLow { lowUnderInstalledPolicy = nil }
+        guard let threshold else { return }
+        self.threshold = threshold
+        pendingThreshold = nil
+        if threshold == 0 { observation = .none; lowUnderInstalledPolicy = nil }
+    }
+    mutating func beginRelease() {
+        if phase == .active { phase = .releasing }
+    }
+    @discardableResult mutating func observe(_ reading: BatteryReading, endingLease: Bool = false) -> Bool {
+        if endingLease { beginRelease() }
+        if reading.onBattery == false {
+            // A live return to AC ends this episode, including its hint for
+            // legacy stale tokens. An explicit helper revocation is independent.
+            lowUnderInstalledPolicy = nil
+            if phase == .releasing { phase = .cancelledByAC }
+            // The controller may already consider an earlier reading low
+            // under an edit that never reached the helper.
+            observation = .cancelledByExternalPower
+        } else if phase == .active, observation == .cancelledByExternalPower,
+                  reading.onBattery == true, let percent = reading.percent, (0...100).contains(percent) {
+            // A new live measurement supersedes the earlier AC veto. Only the
+            // controller can judge it against a not-yet-installed cutoff.
+            observation = .none
+        }
+        let installedLow = BatterySleepCommand.shouldSleep(onBattery: reading.onBattery, percent: reading.percent, cutoff: threshold)
+        if installedLow { lowUnderInstalledPolicy = UUID() }
+        let requestedLow = BatterySleepCommand.shouldSleep(onBattery: reading.onBattery, percent: reading.percent, cutoff: pendingThreshold ?? 0)
+        // Release itself can discover the next low. Only AC seen during
+        // retirement vetoes later readings from the retiring connection.
+        if installedLow || requestedLow, phase != .cancelledByAC {
+            observation = .confirmedLow
+        }
+        return lowUnderInstalledPolicy != nil || revokedForBattery
+    }
+    mutating func classifyRejection(_ error: Error, reading: BatteryReading) -> PowerLeaseLoss? {
+        // Classify legacy stale tokens against the installed lease. A rejected
+        // update can also confirm low charge under the *requested* policy.
+        let loss = PowerLeaseLoss.classify(error, batteryTriggered: observe(reading, endingLease: true))
+        // A signed client retires its connection before delivering an error.
+        // The next operation on this token may see only a transport failure.
+        // Retain the actual cause, never infer it from low charge alone.
+        return loss ?? (revokedForBattery ? .battery : nil)
+    }
+    mutating func recordBatteryRevocation() { revokedForBattery = true }
+}
+
+enum PowerLeaseLoss: Equatable {
+    case ownership, battery
+
+    static func classify(_ error: Error, batteryTriggered: Bool) -> Self? {
+        let failure = error as NSError
+        guard failure.domain == "ai.nightr.powerhelper", failure.code == 1 else { return nil }
+        switch failure.localizedDescription {
+        case String(describing: PowerError.externalChange), String(describing: PowerError.ownershipResetRequired): return .ownership
+        case String(describing: PowerError.unsafeBattery): return .battery
+        case String(describing: PowerError.staleLease): return batteryTriggered ? .battery : .ownership
+        default: return nil
+        }
+    }
+
+    static func revocationOnRelease(_ error: Error, batteryTriggered: Bool) throws -> Self? {
+        if let loss = classify(error, batteryTriggered: batteryTriggered) { return loss }
+        let failure = error as NSError
+        // A renewal error can retire the connection before the release call.
+        guard failure.domain == "ai.nightr.powerhelper", failure.code == 3 else { throw error }
+        return nil
+    }
+
+    static func confirmRestoration(status: () async throws -> PowerReply) async throws {
+        let reply = try await status()
+        guard !reply.active, !reply.restorationBlocked, reply.lease == nil else { throw ProtectionFailure.helperRestoration }
+    }
+}
+
+/// Notification Center provides callbacks but no cancellation handle. Late
+/// replies only finish a closed stream; they can never submit a notification.
+enum HotspotNotificationReply {
+    static func wait(timeout: Duration = .seconds(2),
+                     start: (@escaping @Sendable (Bool) -> Void) async -> Void) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let (stream, reply) = AsyncStream<Bool>.makeStream()
+        let deadline = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            reply.finish()
+        }
+        defer { deadline.cancel(); reply.finish() }
+        await start { result in reply.yield(result); reply.finish() }
+        var iterator = stream.makeAsyncIterator()
+        return await iterator.next() ?? false
+    }
+}
+
+public enum ProtectionFailure: Error, LocalizedError {
+    case setup, busy, lease, assertion, helperRestoration, localRestoration
+    public var errorDescription: String? {
+        switch self {
+        case .setup: return "The signed power helper needs setup. Closed-lid protection is unavailable."
+        case .busy: return "Another Nightr session is keeping this Mac awake. Stop protection there, then choose Start here."
+        case .lease: return "The power helper lease is no longer confirmed."
+        case .assertion: return "macOS could not create the awake assertion."
+        case .helperRestoration: return "The power helper did not confirm that system sleep was restored."
+        case .localRestoration: return "macOS could not restore the display or release the awake assertions."
+        }
+    }
+}
+
+#if os(macOS)
+import CoreGraphics
 import IOKit
-import IOKit.ps
 import IOKit.pwr_mgt
 import UserNotifications
 import Security
+import ServiceManagement
 import OSLog
-import NightrCore
-import NightrController
 import NightrPowerClient
-import NightrPowerProtocol
+
+extension ManagedHelperReadiness {
+    package static func checkInstalled() async -> Self {
+        await check(enabled: { MacControllerPlatform.helperRegistrationEnabled }, signedStatus: {
+            try await MacControllerPlatform.helperStatus(teamID: MacControllerPlatform.signedTeam())
+        })
+    }
+}
 
 private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
-public enum ProtectionFailure: Error, LocalizedError {
-    case setup, lease, assertion
-    public var errorDescription: String? {
-        switch self {
-        case .setup: return "The signed power helper needs setup. Closed-lid protection is unavailable."
-        case .lease: return "The power helper lease ended. Protection has been released."
-        case .assertion: return "macOS could not create the awake assertion."
+struct LidObservation: Sendable {
+    let closed: Bool
+    let causesSleep: Bool
+
+    // A docked Mac can report a physically closed lid without sleeping.
+    // Only the latter policy controls lock, dim and display sleep.
+    var appliesClosedLidPolicy: Bool { closed && causesSleep }
+
+    static func read() -> Self {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return Self(closed: false, causesSleep: false) }
+        defer { IOObjectRelease(root) }
+        func flag(_ key: String) -> Bool {
+            IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false
         }
+        return Self(closed: flag("AppleClamshellState"), causesSleep: flag("AppleClamshellCausesSleep"))
     }
 }
 
 public actor MacControllerPlatform: ControllerPlatform {
-    private var power: SignedPowerClient?
-    private var powerTeam: String?
-    private var pendingAcquire: SignedPowerClient?
-    private var lease: String?
-    private var protectionGeneration = UUID()
+    private let powerTeam: String?
+    private typealias HelperLease = (client: SignedPowerClient, token: String)
+    private var lease: HelperLease?
+    private var leaseBattery = LeaseBatteryEvidence(threshold: 0)
+    private var ownership = PowerOwnershipState()
+    private var helperRestorationNeeded = false
     private var renewer: Task<Void, Never>?
     private var assertions: [IOPMAssertionID] = []
     private var displayAssertion: IOPMAssertionID?
-    private var heldSettings: Settings?
-    private var lidWasClosed = false
+    private var assertionsReleased: Bool { displayAssertion == nil && assertions.isEmpty }
+    private var heldPolicy: (settings: Settings, authorization: ProtectionAuthorization)?
+    private var closedLidPolicyActive = false
     private let displayActions = DisplayActions()
     private var activeJoin: BoundedProcess?
     private var internetTask: URLSessionDataTask?
-    private var ready = false
-    private var lastReadiness = Date.distantPast
-    private let agentActivity = AgentActivityMonitor()
-    private let activityTelemetry = ActivityTelemetry()
-    private let worker: NetworkWorkerClient
+    private var leaseHealthy = false
+    private var readiness = HelperReadinessCache()
+    public nonisolated let activitySampler: (any ControllerActivitySampling)? =
+        ActivitySampler(agents: AgentActivityMonitor(), telemetry: ActivityTelemetry())
+    private let worker: NetworkWorkerClient?
     private var session: URLSession?
     public init() {
-        let bundle = Bundle.main.bundleURL
-        let executable = bundle.pathExtension == "app" ? bundle.appendingPathComponent("Contents/MacOS/NightrNetworkWorker") :
-            URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("NightrNetworkWorker")
-        worker = NetworkWorkerClient(executable: executable)
-        if let team = Self.signedTeam(),
-           let client = try? SignedPowerClient(teamID: team) { powerTeam = team; power = client }
+        // Both owners ship next to the worker. argv[0] can be a bare command
+        // name or the public /usr/local/bin link, not the running image.
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        if proc_pidpath(getpid(), &path, UInt32(path.count)) > 0,
+           let image = String(validatingUTF8: path), image.hasPrefix("/") {
+            let directory = URL(fileURLWithPath: image).deletingLastPathComponent()
+            worker = NetworkWorkerClient(executable: directory.appendingPathComponent("NightrNetworkWorker"))
+        } else {
+            worker = nil
+        }
+        powerTeam = Self.signedTeam()
     }
     public static func signedTeam() -> String? {
         var code: SecCode?
@@ -71,49 +365,87 @@ public actor MacControllerPlatform: ControllerPlatform {
               SecCodeCheckValidity(code, [], requirement) == errSecSuccess else { return nil }
         return team
     }
+    fileprivate static var helperRegistrationEnabled: Bool {
+        SMAppService.daemon(plistName: "ai.nightr.powerhelper.plist").status == .enabled
+    }
+
     public func acquireProtection(settings: Settings) async throws {
-        guard let power = currentPower() else { throw ProtectionFailure.setup }
-        let generation = protectionGeneration
-        if let token = lease {
+        try await acquireProtection(settings: settings, authorization: ProtectionAuthorization())
+    }
+    public func acquireProtection(settings: Settings, authorization: ProtectionAuthorization) async throws {
+        if let unacknowledgedAcquire = readiness.unacknowledgedAcquire { throw unacknowledgedAcquire }
+        try authorization.checkOwnership(ownership.loss, battery: Self.batteryStatus)
+        let threshold = settings.batteryProtection ? settings.batteryBelow : 0
+        if let lease {
+            guard !displayActions.restorationPending else { throw ProtectionFailure.localRestoration }
+            try requireHelperRegistration()
             do {
-                _ = try await withCheckedThrowingContinuation { continuation in
-                    power.update(lease: token, batteryThreshold: settings.batteryProtection ? settings.batteryBelow : 0) { continuation.resume(with: $0) }
-                }
-                guard !Task.isCancelled, lease == token else { throw ProtectionFailure.lease }
-                heldSettings = settings; try updateDisplay(lidClosed: lidWasClosed, force: true)
-                return
+                try await renewHelperLease(lease, threshold: threshold)
             } catch {
-                if generation == protectionGeneration { await releaseProtection() }
-                throw error
+                throw await failedPolicyUpdate(error)
             }
+            try await authorization.checkBeforeLocalEffects()
+            guard leaseHealthy else { throw await failedPolicyUpdate(ProtectionFailure.lease) }
+            try requireHelperRegistration()
+            try installDisplayPolicy(settings: settings, authorization: authorization)
+            return
         }
-        pendingAcquire = power
-        let reply: NightrPowerProtocol.PowerReply
+        if helperRestorationNeeded {
+            try await confirmHelperRestoration()
+            helperRestorationNeeded = false
+            try authorization.checkOwnership(ownership.loss, battery: Self.batteryStatus)
+        }
+        // An offline panel is the only remaining obligation only after any
+        // previous helper failure has been checked on a fresh connection.
+        try displayActions.retryBeforeAcquiring(assertionsReleased: assertionsReleased)
+        try authorization.check()
+        guard let powerTeam else { throw ProtectionFailure.setup }
+        let client = try SignedPowerClient(teamID: powerTeam)
+        let acknowledgement: (observed: UUID?, helperAcknowledgement: UUID?)
         do {
-            reply = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    power.acquire(batteryThreshold: settings.batteryProtection ? settings.batteryBelow : 0) { continuation.resume(with: $0) }
-                }
-            } onCancel: { power.invalidate() }
+            try requireHelperRegistration()
+            let status = try await Self.helperStatus(using: client)
+            acknowledgement = try ownership.authorizeAcquire(after: status, using: authorization, battery: Self.batteryStatus)
+            try requireHelperRegistration()
         } catch {
-            power.invalidate()
-            if pendingAcquire === power { pendingAcquire = nil }
-            if self.power === power { self.power = nil }
-            ready = false; lastReadiness = Date()
+            client.invalidate()
+            if !(error is CancellationError) { readiness.recordFailure(at: ProcessInfo.processInfo.systemUptime) }
             throw error
         }
-        if pendingAcquire === power { pendingAcquire = nil }
-        guard !Task.isCancelled, let token = reply.lease, reply.active else { power.invalidate(); throw ProtectionFailure.lease }
-        guard generation == protectionGeneration else {
-            power.invalidate()
+        let reply: NightrPowerProtocol.PowerReply
+        // No cause or charge from a previous token applies to a new attempt.
+        leaseBattery = LeaseBatteryEvidence(threshold: threshold)
+        do {
+            reply = try await withCheckedThrowingContinuation { continuation in
+                client.acquire(batteryThreshold: threshold, acknowledgingReset: acknowledgement.helperAcknowledgement) {
+                    continuation.resume(with: $0)
+                }
+            }
+        } catch {
+            client.invalidate()
+            leaseHealthy = false
+            if case .refused(let reason) = readiness.recordAcquireFailure(error, at: ProcessInfo.processInfo.systemUptime) {
+                throw reason
+            }
+            helperRestorationNeeded = true
+            if let revocation = await recordLeaseLoss(error) { throw revocation }
+            throw error
+        }
+        guard let token = reply.lease, reply.active else {
+            client.invalidate()
+            helperRestorationNeeded = true
             throw ProtectionFailure.lease
         }
-        lease = token; ready = true
-        do {
-            try assertion(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString)
-            heldSettings = settings
-            try updateDisplay(lidClosed: lidWasClosed, force: true)
-        } catch { await releaseProtection(); throw error }
+        lease = (client, token)
+        leaseHealthy = true
+        readiness.acquiredLease(at: ProcessInfo.processInfo.systemUptime)
+        ownership.acquired(acknowledging: acknowledgement.observed)
+        // A canceled or partially failed acquire still gets released by the executor.
+        try await authorization.checkBeforeLocalEffects()
+        try authorization.checkOwnership(ownership.loss, battery: Self.batteryStatus)
+        try requireHelperRegistration()
+        try assertion(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString)
+        try installDisplayPolicy(settings: settings, authorization: authorization)
         renewer = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
@@ -121,46 +453,204 @@ public actor MacControllerPlatform: ControllerPlatform {
             }
         }
     }
+    private func requireHelperRegistration() throws {
+        guard Self.helperRegistrationEnabled else {
+            readiness.recordFailure(at: ProcessInfo.processInfo.systemUptime)
+            throw ProtectionFailure.setup
+        }
+    }
+    private func recordProtectionFailure() {
+        leaseHealthy = false
+        readiness.recordFailure(at: ProcessInfo.processInfo.systemUptime)
+    }
     private func assertion(_ kind: CFString) throws {
         var id: IOPMAssertionID = 0
         guard IOPMAssertionCreateWithName(kind, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Nightr coding-agent protection" as CFString, &id) == kIOReturnSuccess else { throw ProtectionFailure.assertion }
         assertions.append(id)
     }
-    private func renew() async {
-        guard let power, let lease else { return }
-        do {
-            _ = try await withCheckedThrowingContinuation { continuation in power.renew(lease: lease) { continuation.resume(with: $0) } }
-        } catch { if self.lease == lease { ready = false; lastReadiness = Date(); await releaseProtection() } }
-    }
-    public func releaseProtection() async {
-        protectionGeneration = UUID()
-        pendingAcquire?.invalidate(); pendingAcquire = nil
-        renewer?.cancel(); renewer = nil
-        if let id = displayAssertion { IOPMAssertionRelease(id) }; displayAssertion = nil
-        _ = displayActions.restore(); heldSettings = nil
-        assertions.forEach { IOPMAssertionRelease($0) }; assertions = []
-        let client = power, token = lease
-        power = nil; lease = nil
-        if let client, let token {
-            _ = try? await withCheckedThrowingContinuation { continuation in client.release(lease: token) { continuation.resume(with: $0) } }
+    private func renewHelperLease(_ current: HelperLease, threshold: Int? = nil) async throws {
+        let precedingLow = leaseBattery.beginRenewal(threshold: threshold)
+        _ = try await withCheckedThrowingContinuation { continuation in
+            if let threshold {
+                current.client.update(lease: current.token, batteryThreshold: threshold) { continuation.resume(with: $0) }
+            } else {
+                current.client.renew(lease: current.token) { continuation.resume(with: $0) }
+            }
         }
-        client?.invalidate()
+        if lease?.token == current.token, leaseHealthy {
+            leaseBattery.acceptRenewal(threshold: threshold, precedingLow: precedingLow)
+        }
     }
-    public func requestBatterySleep(below cutoff: Int) async {
-        guard !Task.isCancelled, let powerTeam, let client = try? SignedPowerClient(teamID: powerTeam) else { return }
+    private func renew() async {
+        guard !Task.isCancelled, let lease else { return }
+        do {
+            try await renewHelperLease(lease)
+        } catch {
+            // The next sample tells the controller to release in its serialized lane.
+            if self.lease?.token == lease.token {
+                recordProtectionFailure()
+                _ = await recordLeaseLoss(error)
+            }
+        }
+    }
+    private func failedPolicyUpdate(_ error: Error) async -> Error {
+        recordProtectionFailure()
+        if let revocation = await recordLeaseLoss(error) { return revocation }
+        // Invalidation can reach the updater before the outstanding renewal's
+        // callback reaches this actor. Join that bounded reply before deciding
+        // whether an otherwise unclassified failure needs an ownership pause.
+        let renewal = renewer
+        renewal?.cancel(); renewer = nil
+        await renewal?.value
+        guard leaseBattery.revokedForBattery || ownership.loss != nil else { return error }
+        let reading = Self.batteryStatus()
+        leaseBattery.observe(reading)
+        return PowerLeaseRevocation(ownershipLoss: ownership.loss, onBattery: reading.onBattery, batteryPercent: reading.percent)
+    }
+    private func recordLeaseLoss(_ error: Error) async -> PowerLeaseRevocation? {
+        let battery = Self.batteryStatus()
+        guard let loss = leaseBattery.classifyRejection(error, reading: battery) else { return nil }
+        if loss == .ownership, !Task.isCancelled, let status = try? await helperStatus() {
+            ownership.observe(status)
+            // An explicit acquire rejection was already ordered before this
+            // status, so a second restoration query is unnecessary.
+            if lease == nil, !status.active, !status.restorationBlocked, status.lease == nil { helperRestorationNeeded = false }
+        }
+        recordLeaseLoss(loss)
+        // A battery veto can occur while retrying an acknowledged loss. Do
+        // not turn the retained observation into a new ownership rejection.
+        return PowerLeaseRevocation(ownershipLoss: loss == .ownership ? ownership.loss : nil,
+                                    onBattery: battery.onBattery, batteryPercent: battery.percent)
+    }
+    private func recordLeaseLoss(_ loss: PowerLeaseLoss) {
+        switch loss {
+        case .ownership:
+            ownership.recordLegacyLoss()
+        case .battery:
+            leaseBattery.recordBatteryRevocation()
+        }
+    }
+    public func powerOwnershipLoss() async -> UUID? { ownership.loss }
+    public func leaseBatteryObservation() async -> LeaseBatteryObservation { leaseBattery.observation }
+    public func releaseProtection() async throws {
+        leaseBattery.beginRelease()
+        let renewal = renewer
+        renewal?.cancel(); renewer = nil
+        heldPolicy = nil
+        if let id = displayAssertion, IOPMAssertionRelease(id) == kIOReturnSuccess { displayAssertion = nil }
+        assertions.removeAll { IOPMAssertionRelease($0) == kIOReturnSuccess }
+        displayActions.restore(assertionsReleased: assertionsReleased)
+
+        // A bounded in-flight renew can tell us why the helper revoked the lease.
+        await renewal?.value
+        do {
+            if let unacknowledgedAcquire = readiness.unacknowledgedAcquire { throw unacknowledgedAcquire }
+            if let lease {
+                self.lease = nil
+                helperRestorationNeeded = true
+                try await releaseHelperLease(client: lease.client, token: lease.token)
+            } else if helperRestorationNeeded {
+                // A missing local token does not settle a previous release error.
+                try await confirmHelperRestoration()
+            }
+            helperRestorationNeeded = false
+        } catch {
+            recordProtectionFailure()
+            throw error
+        }
+        try displayActions.requireRestored()
+    }
+    private func releaseHelperLease(client: SignedPowerClient, token: String) async throws {
+        defer { client.invalidate() }
+        do {
+            let reply: NightrPowerProtocol.PowerReply = try await withCheckedThrowingContinuation { continuation in
+                client.release(lease: token) { continuation.resume(with: $0) }
+            }
+            // The success reply follows the helper's verified restore and journal clear.
+            guard !reply.active, !reply.restorationBlocked else { throw ProtectionFailure.helperRestoration }
+        } catch {
+            // The helper may already have revoked the lease for low battery or
+            // retired the connection after a renewal failed. Verify on a fresh connection.
+            let battery = Self.batteryStatus()
+            if let loss = try PowerLeaseLoss.revocationOnRelease(error, batteryTriggered: leaseBattery.observe(battery)) {
+                recordLeaseLoss(loss)
+            }
+            try await confirmHelperRestoration()
+        }
+    }
+    private func helperStatus() async throws -> PowerReply {
+        try await Self.helperStatus(teamID: powerTeam)
+    }
+    fileprivate static func helperStatus(teamID: String?) async throws -> PowerReply {
+        guard let teamID else { throw ProtectionFailure.setup }
+        let client = try SignedPowerClient(teamID: teamID)
+        defer { client.invalidate() }
+        return try await helperStatus(using: client)
+    }
+    private static func helperStatus(using client: SignedPowerClient) async throws -> PowerReply {
+        return try await withCheckedThrowingContinuation { continuation in
+            client.status { continuation.resume(with: $0) }
+        }
+    }
+    public func managedHelperReady() async -> Bool {
+        guard readiness.unacknowledgedAcquire == nil, !displayActions.restorationPending else { return false }
+        let generation = readiness.beginManagedRead(at: ProcessInfo.processInfo.systemUptime)
+        let token = lease?.token
+        let observed = await ManagedHelperReadiness.check(enabled: {
+            Self.helperRegistrationEnabled
+        }, signedStatus: {
+            // Use a new, bounded signed connection even during a live lease.
+            let reply = try await helperStatus()
+            if token == lease?.token {
+                ownership.observe(reply)
+                if token != nil && !reply.active { throw ProtectionFailure.lease }
+            }
+            return reply
+        })
+        let now = ProcessInfo.processInfo.systemUptime
+        guard observed.ready else {
+            if token == lease?.token { readiness.recordFailure(at: now) }
+            return false
+        }
+        guard readiness.unacknowledgedAcquire == nil, !displayActions.restorationPending else { return false }
+        if lease != nil { return leaseHealthy && readiness.ready }
+        guard token == nil else { return readiness.ready }
+        return readiness.confirmIdleRead(since: generation, at: now)
+    }
+    private func confirmHelperRestoration() async throws {
+        try await PowerLeaseLoss.confirmRestoration {
+            let reply = try await helperStatus()
+            ownership.observe(reply)
+            return reply
+        }
+    }
+    public func confirmPreviousPowerRestoration() async throws {
+        if let unacknowledgedAcquire = readiness.unacknowledgedAcquire { throw unacknowledgedAcquire }
+        displayActions.restore(assertionsReleased: assertionsReleased)
+        // A replacement cannot classify the remaining work as display-only
+        // until it has independently confirmed the previous helper is idle.
+        try await confirmHelperRestoration()
+        try displayActions.requireRestored()
+    }
+    public func requestBatterySleep(cutoff: @Sendable () async -> Int?) async {
+        guard readiness.unacknowledgedAcquire == nil, !Task.isCancelled, let powerTeam,
+              let client = try? SignedPowerClient(teamID: powerTeam) else { return }
         defer { client.invalidate() }
         let process = BoundedProcess()
         await withTaskCancellationHandler {
             do {
                 try await BatterySleepCommand.request(
-                    below: cutoff,
+                    cutoff: cutoff,
                     restoration: {
                         let reply = try await withCheckedThrowingContinuation { continuation in
                             client.status { continuation.resume(with: $0) }
                         }
-                        return (reply.active, reply.restorationBlocked)
+                        return (reply.active, reply.restorationBlocked || !reply.isCurrentHelper || reply.lease != nil)
                     },
-                    hasLease: { self.lease != nil },
+                    hasLease: {
+                        self.lease != nil || self.helperRestorationNeeded ||
+                            self.readiness.unacknowledgedAcquire != nil || self.displayActions.restorationPending
+                    },
                     battery: { Self.batteryStatus() },
                     execute: { executable, arguments, timeout in
                         try await Task.detached {
@@ -175,34 +665,35 @@ public actor MacControllerPlatform: ControllerPlatform {
             }
         } onCancel: { process.cancel() }
     }
-    private func updateDisplay(lidClosed: Bool, force: Bool) throws {
-        guard let settings = heldSettings else { return }
-        if !lidClosed { _ = displayActions.restore() }
-        let keepDisplay = !lidClosed || settings.displayOn || settings.dim
+    private func installDisplayPolicy(settings: Settings, authorization: ProtectionAuthorization) throws {
+        try authorization.checkOwnership(ownership.loss, battery: Self.batteryStatus)
+        try updateDisplay(settings: settings, lidClosed: closedLidPolicyActive, authorization: authorization)
+        heldPolicy = (settings, authorization)
+    }
+    private func updateDisplay(
+        settings: Settings, lidClosed: Bool, authorization: ProtectionAuthorization, onlyIfDeferred: Bool = false
+    ) throws {
+        try displayActions.applyPolicy(
+            settings: settings, lidClosed: lidClosed, authorization: authorization,
+            onlyIfDeferred: onlyIfDeferred, setDisplayAssertion: setDisplayAssertion
+        ) {
+            _ = try BoundedProcess().run(executable: URL(fileURLWithPath: "/usr/bin/pmset"), arguments: ["displaysleepnow"], timeout: 3)
+        }
+    }
+    private func setDisplayAssertion(_ keepDisplay: Bool) throws {
         if keepDisplay && displayAssertion == nil {
             var id: IOPMAssertionID = 0
             guard IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Nightr display policy" as CFString, &id) == kIOReturnSuccess else { throw ProtectionFailure.assertion }
             displayAssertion = id
-        } else if !keepDisplay, let id = displayAssertion { IOPMAssertionRelease(id); displayAssertion = nil }
-        if lidClosed && (force || !lidWasClosed) {
-            if settings.lock { try displayActions.lock() }
-            if settings.dim { try displayActions.dim() }
-            else if !settings.displayOn {
-                _ = try BoundedProcess().run(executable: URL(fileURLWithPath: "/usr/bin/pmset"), arguments: ["displaysleepnow"], timeout: 3)
-            }
+        } else if !keepDisplay, let id = displayAssertion {
+            guard IOPMAssertionRelease(id) == kIOReturnSuccess else { throw ProtectionFailure.localRestoration }
+            displayAssertion = nil
         }
-    }
-    private func currentPower() -> SignedPowerClient? {
-        if power == nil, let powerTeam { power = try? SignedPowerClient(teamID: powerTeam) }
-        return power
     }
     public func cancelOperations() async {
         activeJoin?.cancel(); internetTask?.cancel(); session?.invalidateAndCancel(); session = nil
-        if let pendingAcquire {
-            protectionGeneration = UUID(); pendingAcquire.invalidate()
-            if power === pendingAcquire { power = nil }
-            self.pendingAcquire = nil
-        }
+        // Await the bounded reply to an acquire in the executor before releasing
+        // its token. Canceling the connection here could leave unknown ownership.
     }
     public func verifyInternet(timeout: TimeInterval) async -> Bool {
         let configuration = URLSessionConfiguration.ephemeral
@@ -225,7 +716,8 @@ public actor MacControllerPlatform: ControllerPlatform {
         return false
     }
     public func joinHotspot(ssid: String, timeout: TimeInterval) async -> JoinResult {
-        let process = BoundedProcess(); activeJoin = process; let worker = self.worker
+        guard let worker else { return .unavailable }
+        let process = BoundedProcess(); activeJoin = process
         defer { activeJoin = nil }
         let result = await withTaskCancellationHandler {
             await Task.detached { try? worker.join(ssid: ssid, timeout: timeout, process: process) }.value
@@ -238,58 +730,67 @@ public actor MacControllerPlatform: ControllerPlatform {
         default: return .failed
         }
     }
-    public func sample() async -> MachineSample { await sample(checkAgentActivity: true) }
-    public func sample(checkAgentActivity: Bool) async -> MachineSample {
-        if Date().timeIntervalSince(lastReadiness) >= 10, lease == nil {
-            lastReadiness = Date()
-            if let power = currentPower() {
-                let reply = try? await withCheckedThrowingContinuation { continuation in power.status { continuation.resume(with: $0) } }
-                ready = reply != nil && reply?.restorationBlocked == false
-                if reply == nil { power.invalidate(); if self.power === power { self.power = nil } }
-            } else { ready = false }
+    public func sample() async -> MachineSample {
+        let now = ProcessInfo.processInfo.systemUptime
+        if readiness.beginRead(at: now, hasLease: lease != nil) {
+            let observed = await ManagedHelperReadiness.check(enabled: { Self.helperRegistrationEnabled }, signedStatus: {
+                let reply = try await helperStatus()
+                if readiness.readingAt == now { ownership.observe(reply) }
+                return reply
+            })
+            readiness.finishRead(at: now, observation: observed)
         }
-        let battery = Self.batteryStatus()
-        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
-        var lid = false
-        if root != 0 {
-            let closed = (IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
-            let causesSleep = (IORegistryEntryCreateCFProperty(root, "AppleClamshellCausesSleep" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
-            lid = closed && causesSleep
-            IOObjectRelease(root)
+        // Registration is current even when the signed reply is cached or a lease is held.
+        readiness.observeRegistration(enabled: Self.helperRegistrationEnabled)
+        let lid = LidObservation.read()
+        let source = MacPowerSource()
+        let battery: BatteryReading = (source.onBattery, source.percent)
+        // After detaching the token, AC can still cancel its pending cutoff.
+        // A new low reading without a token cannot establish an active hold.
+        if lease != nil || battery.onBattery == false { leaseBattery.observe(battery) }
+        if readiness.ready, lease != nil, leaseHealthy, ownership.loss == nil,
+           let (settings, authorization) = heldPolicy,
+           !settings.batteryProtection || (try? source.isSafe(threshold: settings.batteryBelow)) == true {
+            do {
+                try updateDisplay(settings: settings, lidClosed: lid.appliesClosedLidPolicy, authorization: authorization,
+                                  onlyIfDeferred: lid.appliesClosedLidPolicy == closedLidPolicyActive)
+            } catch is CancellationError {
+                // Stop and policy replacement revoke their display work.
+            } catch { recordProtectionFailure() }
         }
-        if lid != lidWasClosed {
-            do { try updateDisplay(lidClosed: lid, force: false) }
-            catch { ready = false; lastReadiness = Date(); await releaseProtection() }
-            lidWasClosed = lid
-        }
-        let agent = await agentActivity.snapshot(enabled: checkAgentActivity)
-        let telemetry = await activityTelemetry.snapshot()
-        return MachineSample(onBattery: battery.onBattery, batteryPercent: battery.percent, agentActive: agent == .active,
-                             lidClosed: lid, setupReady: ready, agentObservation: agent, activity: telemetry)
+        closedLidPolicyActive = lid.appliesClosedLidPolicy
+        var sample = MachineSample(onBattery: battery.onBattery, batteryPercent: battery.percent,
+                                   lidClosed: lid.closed, setupReady: readiness.ready,
+                                   powerOwnershipLoss: ownership.loss)
+        // CoreGraphics defines active as connected, awake and drawable.
+        let display = CGMainDisplayID()
+        sample.displayAwake = display != kCGNullDirectDisplay && CGDisplayIsActive(display) != 0
+        return sample
     }
-    private static func batteryStatus() -> (onBattery: Bool, percent: Int?) {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return (false, nil) }
-        for source in sources {
-            guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
-                  description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
-            let onBattery = description[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue
-            guard let current = description[kIOPSCurrentCapacityKey] as? Int,
-                  let total = description[kIOPSMaxCapacityKey] as? Int,
-                  total > 0, current >= 0, current <= total else { return (onBattery, nil) }
-            return (onBattery, Int(Double(current) * 100 / Double(total)))
-        }
-        return (false, nil)
+    private static func batteryStatus() -> BatteryReading {
+        let source = MacPowerSource()
+        return (source.onBattery, source.percent)
     }
-    public func notifyHotspot() async {
-        let content = UNMutableNotificationContent()
-        content.title = "Check Personal Hotspot"
-        content.body = "Turn on Personal Hotspot on your phone if the saved network is not broadcasting. Open Nightr for retry and repair options."
+    // Use the callback API so a late permission lookup cannot stall retirement.
+    private static func checkNotificationPermission(_ reply: @escaping @Sendable (Bool) -> Void) {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            reply(settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional)
+        }
+    }
+    public func notifyHotspot(commit: HotspotNotificationCommit) async {
         // No implicit notification permission prompt during recovery.
-        let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
-        guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
-        try? await center.add(UNNotificationRequest(identifier: "nightr-hotspot", content: content, trigger: nil))
+        let allowed = await HotspotNotificationReply.wait(start: Self.checkNotificationPermission)
+        guard allowed, !Task.isCancelled else { return }
+        _ = await HotspotNotificationReply.wait { reply in
+            let submitted = await commit {
+                let content = UNMutableNotificationContent()
+                content.title = "Check Personal Hotspot"
+                content.body = "Turn on Personal Hotspot on your phone if the saved network is not broadcasting. Open Nightr for retry and repair options."
+                let request = UNNotificationRequest(identifier: "nightr-hotspot", content: content, trigger: nil)
+                UNUserNotificationCenter.current().add(request) { error in reply(error == nil) }
+            }
+            if !submitted { reply(false) }
+        }
     }
 }
 #endif

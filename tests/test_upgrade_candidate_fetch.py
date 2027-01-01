@@ -32,7 +32,10 @@ def artifact(identifier=100, version='0.0.0', **changes):
 
 def report(version='0.0.0', identifier=100, **changes):
     return {'schemaVersion': 1, 'status': 'passed_limited_acceptance', 'version': version, 'commit': SOURCE,
-            'runID': str(identifier), 'freshInstall': 'passed', 'samePackageReinstall': 'passed', 'artifactVerification': 'passed', **changes}
+            'runID': str(identifier), 'freshInstall': 'passed', 'samePackageReinstall': 'passed',
+            'artifactVerification': 'passed', 'locationSigning': 'passed', 'guardedUninstall': 'passed',
+            'installAfterRemoval': 'passed', 'retainedPreferences': 'passed', 'retainedMachineLocks': 'passed',
+            'retainedStop': 'passed', 'setupCheckWithoutHelper': 'passed', **changes}
 
 
 def candidate_zip(tmp_path, version='0.0.0', identifier=100, *, team=TEAM, report_changes=None):
@@ -139,6 +142,8 @@ def test_later_acceptance_commit_accepts_same_source_ancestor_candidates(transpo
     assert provenance['status'] == 'passed_candidate_acquisition'
     assert provenance['baseline']['artifactID'] == 1100
     assert provenance['final']['acceptance']['samePackageReinstall'] == 'passed'
+    assert provenance['final']['acceptance']['guardedUninstall'] == 'passed'
+    assert provenance['final']['acceptance']['installAfterRemoval'] == 'passed'
 
 
 @pytest.mark.parametrize('defect', [None, 'draft', 'prerelease', 'tag', 'url', 'digest', 'size',
@@ -198,7 +203,11 @@ def test_acquisition_refuses_untrusted_candidate_pair(transport, monkeypatch, fa
 
 
 @pytest.mark.parametrize('changes', [{'commit': 'c' * 40}, {'runID': '99'}, {'version': '0.1.0'}, {'freshInstall': 'started'},
-                                     {'samePackageReinstall': 'untested'}, {'status': 'not_started'}])
+                                     {'samePackageReinstall': 'untested'}, {'locationSigning': 'untested'},
+                                     {'setupCheckWithoutHelper': 'untested'},
+                                     {'guardedUninstall': 'started'}, {'installAfterRemoval': 'untested'},
+                                     {'retainedPreferences': None}, {'retainedMachineLocks': 'failed'}, {'retainedStop': 'untested'},
+                                     {'status': 'not_started'}], ids=lambda change: next(iter(change)))
 def test_report_must_prove_the_exact_candidate(tmp_path, changes):
     path = tmp_path / 'report.json'; path.write_text(json.dumps(report(**changes)))
     with pytest.raises(RuntimeError, match='exact run/source/version'):
@@ -211,6 +220,9 @@ def test_workflow_has_readonly_no_signing_authority_and_uploads_only_reports():
     workflow = yaml.safe_load(source)
     assert workflow['permissions'] == {'contents': 'read', 'actions': 'read'}
     assert set(workflow.get('on', workflow.get(True))) == {'workflow_dispatch'}
+    dispatch = workflow.get('on', workflow.get(True))['workflow_dispatch']
+    assert dispatch['inputs']['verify_handoff']['type'] == 'boolean'
+    assert dispatch['inputs']['verify_handoff']['default'] is False
     job = workflow['jobs']['acceptance']
     assert job['if'] == "github.ref == 'refs/heads/main'" and job['runs-on'] == 'macos-15'
     assert 'environment' not in job and 'secrets.' not in source
@@ -220,6 +232,8 @@ def test_workflow_has_readonly_no_signing_authority_and_uploads_only_reports():
     assert len(token) == 1 and 'fetch_upgrade_candidates.py' in token[0]['run']
     install = next(step for step in steps if 'check_upgrade.py' in step.get('run', ''))
     assert 'sudo' not in install['run'] and 'GH_TOKEN' not in install.get('env', {})
+    assert install['env']['VERIFY_HANDOFF'] == '${{ inputs.verify_handoff }}'
+    assert 'if [[ "$VERIFY_HANDOFF" == true ]]; then desktop+=(--verify-handoff); fi' in install['run']
     upload = next(step for step in steps if step.get('uses', '').startswith('actions/upload-artifact@'))
     assert upload['if'] == 'always()'
     assert set(upload['with']['path'].splitlines()) == {'dist/candidate-provenance.json', 'dist/upgrade-acceptance.json'}

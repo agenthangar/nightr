@@ -210,6 +210,16 @@ def nosleep_loop(zsh, tmp_path):
             (( EPOCHSECONDS += ${FAKE_BUSY_SECONDS:-0} ))
         }
         sleep() {
+            # The virtual clock can reach cancellation before the recorder
+            # gets scheduled. Let it finish; the loop still owns reaping it.
+            if [[ ${FAKE_HOTSPOT_BACKEND:-} == record ]]; then
+                zmodload zsh/zselect
+                local -i tries=0
+                while _nosleep_fallback_owned; do
+                    (( ++tries <= 200 )) || { print -u2 "hotspot recorder timed out"; exit 99; }
+                    zselect -t 1
+                done
+            fi
             (( EPOCHSECONDS += $1 ))
             [[ -n ${FAKE_HOTSPOT_BACKEND:-} && -n $_NOSLEEP_HOTSPOT_PID ]] &&
                 print -r -- "child $EPOCHSECONDS $_NOSLEEP_HOTSPOT_PID" >> "$LOOP_LOG"
@@ -1569,8 +1579,9 @@ def test_nosleep_cli_contract_saved_hotspot_details_reach_runtime(nosleep_loop):
     saved = json.dumps({"hotspot": True, "hotspot_ssid": "📱 Test's", "hotspot_after": 4,
                         "hotspot_timeout": 6})
     path.write_text(saved)
-    result, log = nosleep_loop("--hotspot on -A -g0 -e2 -r0", FAKE_ONLINE="0", FAKE_HOTSPOT_BACKEND="record")
-    assert "hotspot 1004 ssid=📱 Test's after=4 timeout=6" in log
+    result, log = nosleep_loop("--hotspot on -A -g0 -e2 -r0", FAKE_ONLINE="0",
+                               FAKE_WIFI_STATE="Unknown", FAKE_HOTSPOT_BACKEND="record")
+    assert [line for line in log if line.startswith("hotspot ")] == ["hotspot 1004 ssid=📱 Test's after=4 timeout=6"]
     assert "exit=0 at=1010" in result.stdout
     assert path.read_text() == saved
 

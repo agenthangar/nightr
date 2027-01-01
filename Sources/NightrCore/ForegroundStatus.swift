@@ -7,7 +7,8 @@ public enum ForegroundStatus {
         var result = ["Nightr \(label)" + (status.state.pause.map { " | \($0.rawValue)" } ?? "")]
         result.append("Agent: \(status.forceMode == true ? "checks paused" : status.sample.agentObservation?.rawValue ?? (status.sample.agentActive ? "active" : "idle")) | Internet: \(status.state.internet.rawValue)")
         let battery = status.sample.batteryPercent.map { "\($0)%" } ?? "unknown"
-        result.append("Power: \(status.sample.onBattery ? "battery" : "AC") | Battery: \(battery) | Lid: \(status.sample.lidClosed ? "closed" : "open")")
+        let power = status.sample.batteryReading.onBattery.map { $0 ? "battery" : "AC" } ?? "unknown"
+        result.append("Power: \(power) | Battery: \(battery) | Lid: \(status.sample.lidClosed ? "closed" : "open")")
         if let activity = status.sample.activity {
             if includeMetrics {
                 result.append("CPU: \(activity.cpuPercent.map { "\($0)%" } ?? "unknown") | GPU: \(activity.gpuPercent.map { "\($0)%" } ?? "unknown")")
@@ -54,6 +55,7 @@ public final class ForegroundStopSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private var uncertainStart = false
+    private var startupStop: (@Sendable () -> Void)?
     public let events: AsyncStream<Void>
     private let continuation: AsyncStream<Void>.Continuation
     public init() {
@@ -66,8 +68,21 @@ public final class ForegroundStopSignal: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }; return stopped || uncertainStart
     }
     private func markUncertainStart() { lock.lock(); uncertainStart = true; lock.unlock() }
+    /// An owner waiting on its first sample must receive Stop immediately.
+    /// Keep the event buffered as well: the CLI still confirms the current endpoint.
+    public func observeStartupStop(_ notify: (@Sendable () -> Void)?) {
+        let alreadyStopped = lock.withLock {
+            startupStop = notify
+            return stopped
+        }
+        if alreadyStopped { notify?() }
+    }
     public func request() {
-        lock.lock(); stopped = true; lock.unlock()
+        let notify = lock.withLock {
+            stopped = true
+            return startupStop
+        }
+        notify?()
         continuation.yield(())
     }
     /// Call immediately before the synchronous Start transport, after any awaited

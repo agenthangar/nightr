@@ -1,0 +1,63 @@
+const assert = require('node:assert/strict');
+
+module.exports = async function checkHelper(page, base, capture) {
+  await page.goto(base + '/activity.html#install');
+  const approval = page.getByRole('dialog', {name:'Allow Nightr to keep your Mac awake'});
+  const login = page.getByRole('dialog', {name:'Login Items · Simulation'});
+  const finish = page.locator('#finish-setup');
+  const install = async result => {
+    await page.selectOption('#install-result', result);
+    await page.click('#sample-install');
+  };
+  const inspect = () => page.evaluate(() => {
+    const {enabled, hold, settings} = ActivityPreview.snapshot(ActivityPreview.state);
+    return {enabled, hold, settings};
+  });
+  const allow = async () => {
+    await approval.getByRole('button', {name:'Open System Settings'}).click();
+    await login.getByRole('button', {name:'Simulate approval'}).click();
+    await finish.waitFor({state:'detached'});
+  };
+  await approval.waitFor();
+  const original = await inspect();
+  assert(!original.enabled && !original.hold);
+  await capture(approval, 'helper-approval');
+  await approval.getByRole('button', {name:'Later'}).click();
+  assert.equal(await finish.innerText(), 'Finish setup');
+  assert(await page.locator('#primary').isDisabled());
+  assert(await page.locator('#force-mode').isDisabled());
+  await capture(page.locator('#popover'), 'helper-pending');
+  await finish.click();
+  await approval.getByRole('button', {name:'Open System Settings'}).click();
+  await login.getByRole('button', {name:'Later'}).click();
+  await finish.click();
+  await allow();
+  assert.deepEqual(await inspect(), original, 'approval must preserve Stop and settings');
+  await page.click('#primary');
+  const active = await inspect();
+  assert(active.enabled && active.hold);
+  await install('ready');
+  assert(!(await approval.isVisible()));
+  assert.deepEqual(await inspect(), active);
+  await install('failed');
+  assert.equal(await finish.innerText(), 'Retry setup');
+  assert.deepEqual(await inspect(), {...active, hold:false});
+  await page.click('#primary');
+  await finish.click();
+  await allow();
+  assert.deepEqual(await inspect(), original, 'Stop while approval is pending must stick');
+  await install('missing');
+  assert(await page.locator('#popover').getByText(/Power helper files are missing/).isVisible());
+  assert.equal(await finish.count(), 0);
+  const prior = page.viewportSize();
+  await page.setViewportSize({width:375, height:800});
+  await page.click('#theme');
+  await install('pending');
+  await capture(approval, 'helper-approval-light');
+  await page.keyboard.press('Escape');
+  await approval.waitFor({state:'hidden'});
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await capture(page.locator('main'), 'helper-pending-narrow');
+  await page.setViewportSize(prior);
+  console.log('Helper proposal: approval, deferral, retry, missing files and saved intent passed.');
+};

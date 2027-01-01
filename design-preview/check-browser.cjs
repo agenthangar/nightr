@@ -8,7 +8,7 @@ const { chromium } = require('playwright');
 async function run() {
   const files = new Map([
     ['index.html', 'text/html'], ['activity.html', 'text/html'], ['setup.html', 'text/html'],
-    ['nightr-app-icon.png', 'image/png']
+    ['package.html', 'text/html'], ['nightr-app-icon.png', 'image/png']
   ]);
   const server = http.createServer(async (req, res) => {
     const file = new URL(req.url, 'http://localhost').pathname.slice(1);
@@ -32,6 +32,8 @@ async function run() {
       }
     };
     await require('./check-setup.cjs')(page, base, capture);
+    await require('./check-package.cjs')(page, base, capture);
+    await require('./check-helper.cjs')(page, base, capture);
     await page.goto(base + '/index.html#settings/connectivity');
     for (const theme of ['light','dark']) {
       await page.evaluate(t => NightrPreview.setAppearance(t), theme);
@@ -205,6 +207,57 @@ async function run() {
     }
     await page.evaluate(()=>ActivityPreview.event('start'));
     assert(await page.locator('.pane-status-heading').getByText('Checking agent activity…').isVisible());
+
+    await page.goto(base + '/activity.html#force-recovery');
+    await settings.getByLabel('When an agent is active').click();
+    const draftAgent=await settings.getByLabel('When an agent is active').isChecked();
+    await force.click();
+    assert.equal(await force.isChecked(), false);
+    const guidance=settings.getByRole('alert').filter({hasText:'Choose Start'});
+    assert(await guidance.isVisible());
+    assert.equal(await settings.getByLabel('When an agent is active').isChecked(),draftAgent);
+    assert(await settings.getByRole('button',{name:'Save',exact:true}).isVisible());
+    for (const theme of ['dark','light']) {
+      await page.evaluate(t=>document.querySelector('#settings-frame').contentWindow.ActivitySettingsBridge.theme(t),theme);
+      assert(await guidance.isVisible());
+      assert(await guidance.evaluate(el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().bottom<=innerHeight));
+      await capture(settings.locator('.native-settings'),'force-recovery-'+theme);
+    }
+    await settings.getByRole('button',{name:'Cancel',exact:true}).click();
+    await page.locator('#primary').click();
+    await page.locator('#open-settings').click();
+    await settings.locator('[data-settings-tab="protection"]').click();
+    await force.check();
+    assert.equal(await guidance.count(),0);
+    await settings.getByRole('button',{name:'Cancel',exact:true}).click();
+    console.log('Protection Settings: rejected Force showed Start guidance, preserved the draft and recovered.');
+
+    await page.goto(base + '/activity.html#restore-protection');
+    assert.equal(await page.locator('#primary').innerText(),'Stop protection');
+    assert.equal(await page.locator('#restore').innerText(),'Start protection');
+    assert.equal(await page.locator('#force-mode').count(),0);
+    assert.equal(await page.evaluate(()=>ActivityPreview.snapshot(ActivityPreview.state).hold),false);
+    await capture(page.locator('#popover'),'restore-protection');
+    await page.locator('#restore').click();
+    assert.equal(await page.locator('#restore').count(),0);
+    assert(await page.locator('#force-mode').isEnabled());
+    await page.reload();
+    await page.locator('#restore').waitFor();
+    await page.locator('#primary').click();
+    assert.equal(await page.locator('#primary').innerText(),'Start protection');
+    assert.equal(await page.evaluate(()=>ActivityPreview.snapshot(ActivityPreview.state).enabled),false);
+    console.log('Protection recovery: Start replaces blocked Force while Stop stays available.');
+
+    await page.goto(base + '/activity.html#login-opt-out');
+    await page.getByText('Login resume is disabled. Start to enable protection.',{exact:true}).first().waitFor();
+    assert.equal(await page.locator('#primary').innerText(),'Stop protection');
+    assert.equal(await page.locator('#restore').innerText(),'Start protection');
+    assert.equal(await page.evaluate(()=>ActivityPreview.snapshot(ActivityPreview.state).hold),false);
+    await capture(page.locator('#popover'),'login-opt-out');
+    await page.locator('#restore').click();
+    assert.equal(await page.locator('#restore').count(),0);
+    assert(await page.locator('#force-mode').isEnabled());
+    console.log('Login resume disabled: Start is reachable alongside Stop.');
 
     await page.goto(base + '/activity.html#settings/general');
     const updates=settings.getByRole('group',{name:'Updates',exact:true});

@@ -1,4 +1,5 @@
 import Foundation
+import NightrCore
 #if os(macOS)
 import Darwin
 #else
@@ -6,6 +7,48 @@ import Glibc
 #endif
 
 public enum NativeOperationError: Error { case unavailable, timedOut, cancelled, failed, malformed }
+
+/// A dedicated app process owns all maintenance locks, including during
+/// asynchronous Service Management callbacks. Success here is never evidence
+/// of readiness: the new owner still checks the signed daemon independently.
+package enum InstalledServiceRefresh {
+    package static func attempt(appExecutable: URL, timeout: TimeInterval = 28) async -> Bool {
+        let process = BoundedProcess()
+        return await withTaskCancellationHandler {
+            await Task.detached {
+                do {
+                    _ = try process.run(executable: appExecutable, arguments: DesktopServiceRefreshInvocation.arguments,
+                                        timeout: timeout)
+                    return true
+                } catch { return false }
+            }.value
+        } onCancel: { process.cancel() }
+    }
+
+    /// An XPC timeout alone never means that a daemon is safe to replace.
+    /// Only explicit setup may use an existing Terminal authorization for
+    /// the signed guard's read-only launchd and power journal checks.
+    package static func confirmUnloaded(
+        arguments: [String], verifyGuard: (URL) throws -> Void,
+        run: (URL, [String], TimeInterval) throws -> Void = { executable, args, timeout in
+            _ = try BoundedProcess().run(executable: executable, arguments: args, timeout: timeout,
+                                         environment: ["PATH": "/usr/bin:/bin", "LC_ALL": "C"])
+        }
+    ) throws {
+        guard DesktopSetupInvocation(arguments: arguments) != nil else {
+            throw DesktopServiceError("Couldn’t reach the power helper. Choose Stop and Quit, then run nightr setup in Terminal.")
+        }
+        let guardURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/ai.nightr.installguard")
+        try verifyGuard(guardURL)
+        do {
+            try run(URL(fileURLWithPath: "/usr/bin/sudo"),
+                    ["-n", "--", guardURL.path, "uninstall-check-inactive-helper"], 20)
+        } catch {
+            throw DesktopServiceError("Couldn’t verify that the power helper is unloaded and power settings are restored. " +
+                "Run sudo -v in Terminal, then retry the same setup command there. If this persists, check Nightr’s power warning before retrying.")
+        }
+    }
+}
 
 private final class ProcessOutput: @unchecked Sendable {
     private let lock = NSLock()

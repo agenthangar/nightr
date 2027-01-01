@@ -38,6 +38,7 @@ public final class SignedPowerClient {
         connection = NSXPCConnection(machServiceName: "ai.nightr.powerhelper", options: .privileged)
         connection.remoteObjectInterface = NSXPCInterface(with: NightrPowerXPC.self)
         connection.setCodeSigningRequirement(requirement)
+        connection.interruptionHandler = { [weak self] in self?.invalidate() }
         connection.resume()
     }
     deinit { connection.invalidate() }
@@ -55,12 +56,16 @@ public final class SignedPowerClient {
         }
         return connection.remoteObjectProxyWithErrorHandler(failure) as? NightrPowerXPC
     }
-    public func acquire(batteryThreshold: Int, completion: @escaping (Result<PowerReply, Error>) -> Void) {
+    public func acquire(batteryThreshold: Int, acknowledgingReset: UUID? = nil, completion: @escaping (Result<PowerReply, Error>) -> Void) {
         let response = BoundedReply(completion, onFailure: { [weak self] in self?.invalidate() })
-        remote { response.finish(.failure($0)) }?.acquire(batteryThreshold) { token, error in
+        guard let helper = remote({ response.finish(.failure($0)) }) else { return }
+        let received: (String?, String?) -> Void = { token, error in
             if let token { response.finish(.success(PowerReply(active: true, restorationBlocked: false, lease: token))) }
             else { response.finish(.failure(NSError(domain: "ai.nightr.powerhelper", code: 1, userInfo: [NSLocalizedDescriptionKey: error ?? "Helper unavailable"]))) }
         }
+        // Never fall back to an older daemon, even without a reset to acknowledge.
+        helper.acquireV2(batteryThreshold, expectedBuild: PowerServiceBuild.current,
+                         observation: acknowledgingReset?.uuidString, reply: received)
     }
     public func renew(lease: String, completion: @escaping (Result<PowerReply, Error>) -> Void) {
         let response = BoundedReply(completion, onFailure: { [weak self] in self?.invalidate() })

@@ -27,6 +27,37 @@ replaces it. A controller handoff has bounded retries; a failed durable Stop is
 reported as an error so it cannot be mistaken for confirmed Off.
 Status is read-only and does not open setup, a picker or an authorization prompt.
 Conflicting run settings are rejected while a monitor is already enabled.
+If a CLI or MCP client uses a different `XDG_CONFIG_HOME` from the running
+controller, Start can’t safely choose between the two battery policies. Use
+the same configuration file in both sessions, or choose **Stop and Quit**
+before starting from the intended environment. A symlink to the same file
+works. Stop remains available from either environment.
+
+If Start or Save reports an unreadable private Settings receipt, check the
+hidden file ending in `.nightr-battery` beside the actual configuration file
+(normally `.config.json.nightr-battery`). It must be a regular file owned by
+your account, with read and write permission for you alone (`0600`). Restore
+those permissions on the original file and retry. The receipt records which
+desktop changes took effect, so keep it with the configuration.
+
+If the running controller predates the updated app, Start is refused until
+you choose **Stop and Quit** and reopen the installed Nightr. You can still
+use `nightr status` and `nightr stop` with the older controller.
+
+If the controller keeps exiting unexpectedly, Nightr allows three automatic
+protection restarts. This includes failures during the initial checks.
+An orderly logout preserves your choice. Opening an idle controller while
+Off does not use a protection restart. If you see the restart limit,
+choose **Start protection** or run `nightr start` again.
+
+If the helper didn’t confirm a protection request, run `nightr stop`, wait
+for the controller to exit, then run `nightr start`. In the menu, choose
+**Stop and Quit**, reopen Nightr and choose **Start protection**. The new
+controller must confirm that power settings were restored before it can
+keep your Mac awake. A successful `setup --check` alone can’t confirm this.
+While the old controller needs to exit, JSON status includes
+`controllerRestartRequired: true` and MCP Start reports
+`controller_restart_required`.
 
 JSON uses a versioned controller-response envelope. A successful reply has
 `version: 1` and a `status` object; the hold is `status.holding` and enabled intent
@@ -102,6 +133,8 @@ nightr config --show           # display saved defaults without writing
 nightr config --edit           # edit JSON with VISUAL/EDITOR
 nightr update --check          # inspect the recorded owner's update route
 nightr update                 # request an owner-preserving package update
+nightr reinstall              # repair the installed version without upgrading
+nightr uninstall              # remove the app and services, keeping preferences
 ```
 
 Setup handles machine readiness and explicit macOS authorization. It does not
@@ -109,13 +142,37 @@ reset preferences or start protection merely because setup was opened. CLI-only
 setup registers the shared power helper without adding a login agent or starting
 a monitor. Desktop setup manages its supported login services. Authorization may
 remain pending in System Settings; a failed or incomplete setup needs attention
-before protection can start.
+before protection can start. `nightr setup` and `nightr setup --cli-only`
+report success only after verifying that the registered helper answers
+with the installed build’s identity, a valid signature and no blocked restoration. `nightr setup --check`
+and MCP check the same requirements without changing registration.
+
+If the helper needs an update or still doesn’t respond after retrying, choose
+**Stop and Quit** or run `nightr stop`. Then run `nightr setup` in Terminal
+(`nightr setup --cli-only` for a helper-only installation). If setup cannot
+verify an unloaded helper, run `sudo -v` and repeat the same setup command
+in that Terminal. This lets the signed installer guard check for a running
+service or an outstanding power change. A failed check blocks replacement.
+If setup reports that the stopped controller has closed, repeat the command.
+If it reports that the helper was updated but power restoration is pending,
+open Nightr, choose **Stop and Quit**, then repeat setup. The controller
+checks the earlier power change before finishing recovery.
+After setup succeeds, use `nightr start` when you want protection again.
+
+The graphical Installer and a visible Settings update can start helper setup
+automatically. If macOS asks for approval, choose **Open System Settings** or
+**Later**. Return to **Finish setup** in the menu bar. Neither login nor a
+headless controller launch requests registration. If the menu says protection
+was interrupted, choose **Start protection** to restore it or **Stop protection**
+to stay off. Force becomes available again after recovery.
 
 For a manually installed signed package that has no recorded update owner,
 `nightr setup --direct-updates` explicitly requests direct-update ownership.
 It verifies the canonical installation and package receipt, and refuses an
-existing Homebrew owner. This action does not install a helper, register login,
-open the app or start protection. Ordinary update checks never claim ownership.
+existing Homebrew owner. If you use more than one Homebrew installation,
+put the one that installed Nightr first on `PATH`. Resolve conflicting cask
+receipts before trying again. This action does not install a helper, register
+login, open the app or start protection. Ordinary update checks never claim ownership.
 
 Opening setup or hotspot settings reuses the canonical app and its existing
 Settings draft. A fresh Settings launch only presents the app; it does not start
@@ -128,10 +185,24 @@ Config edits everyday preferences. Defaults remain in
 `${XDG_CONFIG_HOME:-~/.config}/nosleep/config.json`; existing configuration keys
 and the `agenthangar.nosleep.hotspot` Keychain service are retained. The terminal
 editor uses arrow keys or j/k, staged review and save/cancel. CLI edits apply to
-the next run. Native app Settings share the schema and apply validated changes
-at a controller loop boundary. Saving preferences does not silently install a
-privileged helper. Imported requirement policies and any stored `inactivity`
-value survive unrelated app edits; the app has no separate inactivity timer.
+the next run, including changes to the battery cutoff. After Stop or login
+opt-out, choosing Start or Force mode in the desktop app reloads saved defaults.
+Force mode during a live run keeps that run’s options. Options such as `--forever`
+apply only to the CLI run that requested them.
+CLI, foreground and MCP Start validate settings before launching a controller.
+The accepting controller reads saved defaults again and reapplies only explicit
+run options. If you save a cutoff in the app during launch, the controller
+checks it before the first hold, including when resuming an enabled run.
+A delayed notification for a Save already included at Start cannot overwrite
+the new run’s settings or command-line options.
+
+Native app Settings share the schema and apply validated changes at a
+controller loop boundary. If Nightr is already
+releasing a hold for low battery, the final sleep check uses the latest cutoff
+saved in the app. Turning off the cutoff in the app cancels that pending request.
+Saving preferences does not silently install a privileged helper. Imported requirement policies
+and any stored `inactivity` value survive unrelated app edits; the app has no
+separate inactivity timer.
 
 Updates follow the Homebrew or direct-install owner. When a manually installed
 AgentHangar cask has no Nightr ownership record, `nightr update` verifies the
@@ -140,6 +211,39 @@ owner. Updates preserve configuration, credentials and enabled intent, and refus
 concurrent active controllers that cannot be safely quiesced. An incomplete
 installation transaction blocks new protection until a trusted installation
 repair succeeds. A regular update does not acquire a previously absent app.
+
+Run `nightr reinstall` or `nightr uninstall` in an interactive Terminal as your
+own user. Check the owner and version shown before approving. A Homebrew repair
+requires a matching local cask and published image; a newer cask is an update,
+not a repair. A direct repair also requires the matching published manifest.
+Conflicting receipts stop the command. If Homebrew is unavailable and no
+owner was recorded, confirm a direct installation only if you used Nightr.pkg.
+If a manual upgrade left your account’s record on an older version, follow
+the owner-specific message. For a direct installation, `nightr setup
+--direct-updates` verifies and records the installed release. For Homebrew,
+`nightr update` checks the receipt and may also upgrade Nightr. Check the
+version again before retrying.
+
+Repair and removal check that Terminal can reuse administrator approval
+before stopping protection. If that check fails, ask your administrator
+whether the Mac’s `sudo` policy permits repeated commands in one session.
+Ctrl-Z at a package approval prompt cancels the command and returns Terminal
+to the caller after cleanup.
+
+Removal asks for confirmation before administrator approval. Return cancels.
+Once confirmed and authorized, it stops protection and checks restoration before
+unregistering services. Quit other users’ running copies before retrying a
+blocked removal. The command keeps your configuration, saved hotspot passwords
+and Stop intent. To install again, use the signed package or the Homebrew cask.
+
+If removal stops because Nightr can’t confirm power restoration or a clean
+shutdown, leave protection Off. Open Nightr so it can verify that power
+settings were restored. If the helper needs attention, run `nightr setup`
+and finish approval. Once the
+restoration warning clears, run `nightr uninstall` again.
+
+If interrupted after staging, follow [interrupted removal](distribution.md#interrupted-removal)
+to finish both system and account cleanup before a fresh install.
 
 ## MCP server
 
@@ -234,6 +338,12 @@ an idle decision. Each retry doubles the delay, up to five minutes. Internet
 recovery refreshes activity sampling and grace. Lid-close settings control the
 display and lock.
 
+With `--display dim`, docking can take the built-in screen offline. If
+protection pauses or stops before Nightr can restore brightness, open the
+lid. Nightr retries automatically, even while Off. Protection can resume
+only after brightness is restored and the usual conditions are met. If you
+chose Stop, use `nightr start` when you want protection again.
+
 Automatic internet verification and saved-hotspot joins run only when automatic
 monitoring and its internet condition are enabled. Forever, require-none and
 checks-none modes, or disabling the internet condition, suppress them; explicit
@@ -243,9 +353,14 @@ policy change makes internet unnecessary, its connectivity pause can clear; Stop
 battery, inactivity, sleep and setup pauses retain their separate rules. A retained
 hotspot outage does not keep an agent-only run awake after inactivity retries end.
 
-Path availability and Wi-Fi association are not proof of internet access. Eligible
-verification has one active operation, a ten-second cap and a thirty-second start
-cadence. Normal wake requests fresh verification and refreshes condition samples.
+Path availability and Wi-Fi association are not proof of internet access.
+A safety pause or controller replacement makes the previous result historical.
+Only a fresh check can establish current connectivity. Pausing preserves the
+check interval and the outage's remaining hotspot attempts. Eligible verification has one active operation,
+a ten-second cap and a configurable start interval (30 seconds by default).
+Normal wake refreshes condition samples and requests fresh verification. Even
+if the controller missed the sleep notification, a check or join started before
+wake cannot clear an outage or reset its attempt budget.
 Maintenance wakes and sleep do not run probes or joins. A connectivity-only pause
 can recover while awake after verification; an inactivity release waits for a
 normal wake. Nightr restores its own protection; coding agents handle their own
@@ -259,8 +374,15 @@ The safety check applies in both awake modes and takes priority
 over grace, retries and hotspot recovery. AC power does not trigger the cutoff.
 Unsafe or unavailable battery safety data can pause protection. Plugging in or
 recharging can clear a battery pause, while preserving any underlying inactivity
-or connectivity pause. Repeated unclean controller restarts also have a bounded
-recovery allowance; exhausted recovery requires an explicit Start.
+or connectivity pause. If macOS cannot report the power source, the foreground
+display shows `Power: unknown` and MCP reports `battery.onBattery: null`.
+In `status --json`, check `status.sample.powerSourceUnavailable` before interpreting
+the legacy `onBattery` Boolean. A missing reading cannot confirm external
+power or authorize a sleep request. While paused for battery safety, Nightr
+cancels internet checks and ignores their late replies.
+
+Repeated unclean controller restarts have a bounded recovery allowance.
+Once exhausted, choose Start before using Force, even after Stop or an update.
 
 ## Saved hotspot and native network chooser
 
