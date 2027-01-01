@@ -224,11 +224,11 @@ private struct BackgroundItemDump {
         }
         if let flags = fields[.flags] { _ = try Self.list(Self.taggedValue(flags).label) }
         let role = try Role.read(type)
-        let state = try Self.dispositionState(disposition)
         let recordUUID = try Self.uuid(uuid[...])
-        if !hasPaddedFields, embedded == nil, Self.isBackgroundActivity(fields) {
+        if !hasPaddedFields, embedded == nil, try Self.isBackgroundActivity(fields, disposition: disposition) {
             return (recordUUID, BackgroundItemEvidence())
         }
+        let state = try Self.dispositionState(disposition)
         return (recordUUID,
                 try Self.evidence(for: fields, identifier: ItemIdentifier(identifier), embedded: embedded ?? [],
                                   role: role, state: state, systemScope: systemScope))
@@ -469,18 +469,24 @@ private extension BackgroundItemDump {
     static let helperLabel = UninstallHelperProof.label
     static let backgroundActivityID = "\(Role.backgroundTasks.rawValue).\(appID)"
 
-    private static func isBackgroundActivity(_ fields: [Field: String]) -> Bool {
+    private static func isBackgroundActivity(_ fields: [Field: String], disposition: String) throws -> Bool {
         // macOS 27 reports activity alongside the app's separate login
-        // record. Recognize the allowed and disallowed null-URL forms.
-        let disposition = fields[.disposition]
+        // record. Its alert flag does not describe a service registration.
         guard fields[.type] == "background tasks (0x2000)",
-              disposition == "[enabled, disallowed, notified] (0x9)" ||
-                disposition == "[enabled, allowed, notified] (0xb)",
               fields[.identifier] == backgroundActivityID, fields[.parentIdentifier] == "\(Role.app.rawValue).\(appID)",
               fields[.url] == "(null)",
               fields[.bundleIdentifier, default: "(null)"] == "(null)",
               fields[.executablePath, default: "(null)"] == "(null)",
               fields[.associatedBundleIDs] == nil else { return false }
+        let (label, bits) = try taggedValue(disposition, allowsDecimal: true)
+        let enabled: UInt64 = 0x1, allowed: UInt64 = 0x2, notified: UInt64 = 0x8, alerted: UInt64 = 0x20
+        guard bits & enabled != 0, bits & ~(enabled | allowed | notified | alerted) == 0,
+              label.hasSuffix("]") else { return false }
+        var expected: Set<String> = ["enabled", bits & allowed == 0 ? "disallowed" : "allowed",
+                                     bits & notified == 0 ? "not notified" : "notified"]
+        if bits & alerted != 0 { expected.insert("alerted") }
+        let words = try list(label)
+        guard words.count == expected.count, Set(words) == expected else { return false }
         return ![Field.name, .developerName, .flags].compactMap { fields[$0] }
             .contains { ItemIdentifier.mentionsNightr($0, includesAppFamily: true) }
     }

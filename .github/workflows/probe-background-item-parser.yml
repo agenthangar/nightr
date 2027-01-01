@@ -141,6 +141,14 @@ jobs:
           assert parse(injected("background tasks (0x2000)", activity, "(null)",
                                 "[enabled, allowed, notified] (0xb)", "Synthetic Nightr - background tasks",
                                 parent="2.ai.nightr.app")) == (expected, set(), set())
+          for disposition in ["[enabled, disallowed, notified, alerted] (0x29)",
+                              "[enabled, allowed, notified, alerted] (0x2b)"]:
+              assert parse(injected("background tasks (0x2000)", activity, "(null)", disposition,
+                                    parent="2.ai.nightr.app")) == (expected, set(), set())
+          for disposition in ["[enabled, disallowed, notified, alerted] (0x9)",
+                              "[enabled, disallowed, notified] (0x29)"]:
+              assert parse(injected("background tasks (0x2000)", activity, "(null)", disposition,
+                                    parent="2.ai.nightr.app")) == (set(), expected, set())
           assert parse(injected(disposition=disabled, embedded=activity)) == (expected, set(), set())
           assert parse(injected(embedded=activity)) == (expected - {"menuBarApp"}, {"menuBarApp"}, {"menuBarApp"})
           ambiguous = parse(injected("background tasks (0x2000)", activity,
