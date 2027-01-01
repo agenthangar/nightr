@@ -1,7 +1,7 @@
 name: Verify the background-item inventory parser (#66)
 on:
   push:
-    branches: [ci/nightr-66-inventory-parser]
+    branches: [ci/nightr-66-inventory-compatibility]
 permissions:
   contents: read
 jobs:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-latest]
+        os: [macos-15, macos-26, xcode-27]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
@@ -22,14 +22,16 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS" = macOS
           test "$(id -u)" -ne 0
+          /usr/bin/sw_vers
           cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
           import Foundation
 
           guard CommandLine.arguments.count == 2, let uid = UInt32(CommandLine.arguments[1]) else { exit(2) }
           let input = FileHandle.standardInput.readDataToEndOfFile()
           do {
-              let absent = try UninstallBackgroundItemInventory.absentServices(in: input, ownerUID: uid)
-              print(absent.map(\.rawValue).sorted().joined(separator: ","))
+              let inventory = try UninstallBackgroundItemInventory.inspect(input, ownerUID: uid)
+              print(inventory.absentServices.map(\.rawValue).sorted().joined(separator: ","))
+              print(inventory.otherUserServices.map(\.rawValue).sorted().joined(separator: ","))
           } catch {
               print("unconfirmed")
           }
@@ -58,19 +60,25 @@ jobs:
               elif scope is not None and re.fullmatch(rb" #\d+:", line):
                   groups[scope] += 1
           roles = collections.Counter(re.findall(rb"(?m)^\s+Type: ([a-z ]+ \(0x[0-9a-f]+\))$", inventory.stdout))
-          print("Root inventory item counts:", dict(groups), "role counts:", {k.decode():v for k,v in roles.items()})
+          timestamps = len(re.findall(rb"(?m)^[ \t]+Last Use:", inventory.stdout))
+          print("Root inventory item counts:", dict(groups), "role counts:",
+                {k.decode():v for k,v in roles.items()}, "Last Use fields:", timestamps)
 
           def parse(data):
               result = subprocess.run([executable, uid.decode()], input=data, capture_output=True, check=True, timeout=10)
               assert not result.stderr
-              return set(result.stdout.decode().strip().split(","))
+              lines = result.stdout.decode().splitlines()
+              if lines == ["unconfirmed"]:
+                  return None
+              assert len(lines) == 2
+              return tuple(set(line.split(",")) if line else set() for line in lines)
 
-          assert parse(inventory.stdout) == expected, "Fresh root inventory was not accepted"
+          assert parse(inventory.stdout) == (expected, set()), "Fresh root inventory was not accepted"
           print("Complete root inventory confirms absence of all three Nightr registrations.")
           missing_owner = re.sub(rb"(Records for UID\s+)" + uid + rb"(\s+:)", rb"\g<1>3000\g<2>", inventory.stdout, count=1)
-          assert missing_owner != inventory.stdout and parse(missing_owner) == {"unconfirmed"}
+          assert missing_owner != inventory.stdout and parse(missing_owner) is None
           generations = list(re.finditer(rb"(?m)^[ \t]+Generation:[^\n]+$", inventory.stdout))
-          assert generations and parse(inventory.stdout[:generations[-1].start()]) == {"unconfirmed"}
+          assert generations and parse(inventory.stdout[:generations[-1].start()]) is None
           print("Missing user scope and truncated inventory refuse proof.")
           for kind, identifier in {
               "loginAgent": b"8.ai.nightr.agent",
@@ -80,6 +88,20 @@ jobs:
               with_record, edits = re.subn(rb"(?m)^([ \t]+Identifier:[ \t]+)[^\n]+$",
                   rb"\g<1>" + identifier, inventory.stdout, count=1)
               assert edits == 1
-              assert kind not in parse(with_record), "Synthetic registration in real inventory shape was missed"
+              parsed = parse(with_record)
+              assert parsed is not None and kind not in parsed[0], "Synthetic registration in real inventory shape was missed"
           print("All three synthetic Nightr registrations veto their absence proofs.")
+          next_uid = max(map(int, groups)) + 1
+          assert next_uid <= 4294967295
+          other_user = ["========================",
+                        f" Records for UID {next_uid} : 1F2E3D4C-0000-0000-0000-000000000000",
+                        "========================", "", " Items:", "", " #1:"]
+          fields = {"UUID": "1F2E3D4C-0000-0000-0000-000000000001", "Name": "Synthetic Nightr",
+                    "Developer Name": "Synthetic Developer", "Type": "app (0x2)", "Flags": "[  ] (0)",
+                    "Disposition": "[enabled, disallowed, not notified] (0x1)", "Identifier": "2.ai.nightr.app",
+                    "URL": "file:///Applications/Nightr.app/", "Generation": "0"}
+          other_user.extend(f"{field:>21}: {value}" for field, value in fields.items())
+          injected = ("\n".join(other_user) + "\n\n").encode() + inventory.stdout
+          assert parse(injected) == ({"loginAgent", "powerHelper"}, {"menuBarApp"})
+          print("A synthetic foreign user item is a conflict even with no Nightr entry for the installer account.")
           PY
