@@ -79,13 +79,21 @@ the latest desktop Save with the controller before removing a login service
 that could own that controller. They recheck the preference under the
 registration lock. A later enable cancels removal. If delivery or removal
 fails, the saved opt-out stays pending even after closing the window.
-Reopen Settings and choose **Retry Save**. An existing disabled default alone
-does not authorize service removal.
+Reopen Settings and choose **Retry Save**. When only login removal is
+unfinished, Settings still saves the automatic-download choice and allows
+**Save and Continue** for an update. If Guided Setup warns that removal
+couldn't be confirmed, choose **Continue** again to finish setup while keeping
+the opt-out pending. An existing disabled default alone does not authorize
+service removal.
 On first use, macOS can return `notFound` for a login job that was never
 registered. Nightr still requests removal. It accepts only a successful
 request or ServiceManagement’s specific `kSMErrorJobNotFound` reply, followed
 by a fresh `notRegistered` or `notFound` status. Other errors, missing bundle
 files and contradictory status remain failures. The same rule applies to rollback.
+If macOS cannot confirm removal, review **System Settings → General → Login
+Items**. The notice can persist if there is no item to remove. Use `nightr
+setup --check` to check the power helper. If it needs setup, `nightr setup
+--cli-only` leaves login items alone.
 
 ## Package ownership and updates
 
@@ -202,8 +210,12 @@ After replacement and before controller startup, the installed CLI requests
 installation also requests it. The published 0.1.5 updater gives `finish-update`
 30 seconds, so the new CLI limits this maintenance attempt to eight seconds.
 The new updater allows 90 seconds overall and 28 seconds for maintenance.
-A failed attempt still proceeds to independent controller verification. A
-timeout never proves that macOS removed a job or that a new helper is ready.
+The worker and CLI share one monotonic deadline. Before unregistering a
+service, the worker checks that enough time remains to confirm exit and
+attempt registration. This may defer the login agent on the first update
+from 0.1.5. A deferred service keeps its existing registration. A failed
+attempt still proceeds to independent controller verification; a timeout
+never proves that macOS removed a job or that a new helper is ready.
 
 An enabled but outdated power daemon or login agent needs re-registration.
 Maintenance checks the signed payload on disk and holds the exclusive update

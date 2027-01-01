@@ -229,13 +229,36 @@ def check_owner(runtime, *, enabled=False, stop_id=None):
 def check_installed_handoff(module, observer, report):
     # Keep service registration excluded until *both* processes have retired.
     # The shared record lock permits controller startup, unlike the installer's
-    # exclusive package gate. Do not reopen this inode while holding it.
-    with checks.installer.GLOBAL_LOCK.open('rb') as gate:
+    # exclusive package gate. Open for writing so cleanup can promote this
+    # same record lock without closing or reopening the inode.
+    with checks.installer.GLOBAL_LOCK.open('r+b') as gate:
         fcntl.lockf(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        observe_handoff(module, observer, report)
+        observe_handoff(module, observer, report, gate)
 
 
-def observe_handoff(module, observer, report):
+def retire_visible_handoff(module, gate):
+    # As in package removal, fence new controller starts before retiring the
+    # current owner. A visible window can appear before its startup connects.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            fcntl.lockf(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Could not acquire the exclusive update gate for signed handoff cleanup') from error
+            time.sleep(0.05)
+    module.coordinate('prepare-update')
+    installer = checks.installer
+    with installer.global_installation_lock(required=True, path=installer.CONTROLLER_LOCK, identify=True):
+        # This internal command requires clean Off and only closes the app.
+        module.coordinate('close-for-removal')
+        wait_for_apps(0)
+        checks.require_quiet()
+        module.coordinate('check-update-recovery')
+
+
+def observe_handoff(module, observer, report, gate):
     runtime = module.state_directory() / 'runtime'
     run = checks.installer.run
     expected = cdhash(checks.installer.APP)
@@ -282,13 +305,13 @@ def observe_handoff(module, observer, report):
         run([observer, expected, second, menu])
         if check_owner(runtime, stop_id=stop_id) != second or running_apps() != apps:
             raise RuntimeError('Desktop launch changed controller ownership or Stop')
+    except Exception as error:
+        # The finally block still has to retire any launched app. Preserve a
+        # failed assertion in the report even if retirement also fails.
+        report['handoffVerificationError'] = f'{type(error).__name__}: {error}'[-4096:]
+        raise
     finally:
-        module.coordinate('prepare-update')
-        # This internal command requires clean Off and only closes the app.
-        module.coordinate('close-for-removal')
-        wait_for_apps(0)
-        checks.require_quiet()
-        module.coordinate('check-update-recovery')
+        retire_visible_handoff(module, gate)
     state = json.loads((runtime / 'state.json').read_text())
     if (state.get('lastStopID') != stop_id or state.get('desiredEnabled') is not False or state.get('pause') != 'stopped'
             or json.loads((runtime / 'stop.json').read_text()) != stop_id):

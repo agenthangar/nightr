@@ -235,6 +235,9 @@ Once confirmed and authorized, it stops protection and checks restoration before
 unregistering services. Quit other users’ running copies before retrying a
 blocked removal. The command keeps your configuration, saved hotspot passwords
 and Stop intent. To install again, use the signed package or the Homebrew cask.
+For a Homebrew installation, run `nightr uninstall` with the same Homebrew on
+`PATH`. The command removes the cask receipt after system cleanup. Running
+`brew uninstall --cask` first can leave the app installed without its receipt.
 
 If removal stops because Nightr can’t confirm power restoration or a clean
 shutdown, leave protection Off. Open Nightr so it can verify that power

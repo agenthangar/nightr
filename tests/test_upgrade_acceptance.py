@@ -1,4 +1,5 @@
 """Synthetic contracts only: never install, elevate, sign or contact services."""
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -179,7 +180,8 @@ def test_signed_handoff_needs_desktop_staging_and_its_own_evidence(tmp_path, mon
 
 @pytest.mark.parametrize('fault', ['none', 'not paused', 'stop lost', 'menu hidden', 'owner changed', 'service loaded',
                                    'lock lost', 'unexpected config', 'ready helper', 'dirty power',
-                                   'first identity', 'lost restart reply'])
+                                    'first identity', 'lost restart reply', 'gate briefly busy', 'gate stuck',
+                                    'menu and cleanup fail'])
 def test_signed_handoff_requires_live_stop_same_owner_and_visible_desktop(tmp_path, monkeypatch, fault):
     runtime = tmp_path / 'runtime'
     runtime.mkdir()
@@ -197,20 +199,29 @@ def test_signed_handoff_requires_live_stop_same_owner_and_visible_desktop(tmp_pa
     enabled = False
     ready = False
     exclusion = None
+    update_mode = None
+    controller_claimed = False
+    promotion_attempts = 0
+    elapsed = 0.
     report = {'untested': upgrade.UNTESTED}
 
     def coordinate(command):
         nonlocal ready
         assert exclusion is not None and not exclusion.closed
         if command == 'finish-update':
-            assert not running
+            assert not running and update_mode == fcntl.LOCK_SH
             running.add(next(pids))
             if ready and fault == 'lost restart reply':
                 raise RuntimeError('lost restart reply')
         elif command == 'prepare-update':
             assert stopped or fault == 'first identity'
+            # After the visible open, an app with delayed startup can acquire
+            # ownership as soon as prepare releases the old controller.
+            if ready:
+                assert update_mode == fcntl.LOCK_EX and not controller_claimed
             running.remove(min(running))
         elif command == 'close-for-removal':
+            assert update_mode == fcntl.LOCK_EX and controller_claimed
             running.discard(33)
         else:
             assert command == 'check-update-recovery' and not running
@@ -225,9 +236,38 @@ def test_signed_handoff_requires_live_stop_same_owner_and_visible_desktop(tmp_pa
             raise BlockingIOError
 
     def lockf(file, operation):
-        nonlocal exclusion
-        assert Path(file.name) == gate and operation == fcntl.LOCK_SH | fcntl.LOCK_NB
-        exclusion = file
+        nonlocal exclusion, update_mode, promotion_attempts, elapsed
+        assert Path(file.name) == gate
+        if operation == fcntl.LOCK_SH | fcntl.LOCK_NB:
+            assert exclusion is None
+            exclusion = file
+            update_mode = fcntl.LOCK_SH
+        else:
+            assert operation == fcntl.LOCK_EX | fcntl.LOCK_NB
+            assert file is exclusion and not exclusion.closed and update_mode == fcntl.LOCK_SH
+            promotion_attempts += 1
+            if fault == 'gate briefly busy' and promotion_attempts == 1:
+                raise BlockingIOError
+            if fault == 'gate stuck':
+                elapsed += 5
+                raise BlockingIOError
+            update_mode = fcntl.LOCK_EX
+
+    @contextmanager
+    def claim_controller(*, required, path, identify):
+        nonlocal controller_claimed
+        assert required and path == machine and identify
+        assert update_mode == fcntl.LOCK_EX and not controller_claimed
+        assert running <= {33}
+        controller_claimed = True
+        try:
+            yield
+        finally:
+            controller_claimed = False
+
+    def sleep(duration):
+        nonlocal elapsed
+        elapsed += duration
 
     def run(command, **options):
         nonlocal stopped, enabled
@@ -248,7 +288,7 @@ def test_signed_handoff_requires_live_stop_same_owner_and_visible_desktop(tmp_pa
             observed.append(command[2:])
             if fault == 'first identity':
                 raise RuntimeError('unexpected first owner')
-            if len(command) == 4 and fault == 'menu hidden':
+            if len(command) == 4 and fault in ('menu hidden', 'menu and cleanup fail'):
                 raise RuntimeError('menu hidden')
         elif command[0] == '/usr/bin/open':
             assert ready and running == {25}
@@ -266,33 +306,44 @@ def test_signed_handoff_requires_live_stop_same_owner_and_visible_desktop(tmp_pa
     def quiet():
         assert not running
         assert exclusion is not None and not exclusion.closed
-        if ready and fault == 'service loaded':
-            raise RuntimeError('service loaded')
+        if ready:
+            assert update_mode == fcntl.LOCK_EX and controller_claimed
+            if fault in ('service loaded', 'menu and cleanup fail'):
+                raise RuntimeError('service loaded')
 
     peer = MagicMock()
     peer.__enter__.return_value.getsockopt.side_effect = socket_owner
     monkeypatch.setattr(upgrade.socket, 'socket', lambda *_: peer)
     monkeypatch.setattr(upgrade.fcntl, 'flock', flock)
     monkeypatch.setattr(upgrade.fcntl, 'lockf', lockf)
+    monkeypatch.setattr(upgrade, 'time', SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
     monkeypatch.setattr(upgrade, 'cdhash', lambda _: 'a' * 40)
     monkeypatch.setattr(upgrade, 'running_apps', lambda: running.copy())
     monkeypatch.setattr(upgrade.checks, 'require_quiet', quiet)
     monkeypatch.setattr(upgrade.checks.installer, 'GLOBAL_LOCK', gate)
     monkeypatch.setattr(upgrade.checks.installer, 'CONTROLLER_LOCK', machine)
+    monkeypatch.setattr(upgrade.checks.installer, 'global_installation_lock', claim_controller)
     monkeypatch.setattr(upgrade.checks.installer, 'run', run)
     module = SimpleNamespace(state_directory=lambda: tmp_path, coordinate=coordinate)
-    if fault == 'none':
+    if fault in ('none', 'gate briefly busy'):
         upgrade.check_installed_handoff(module, observer, report)
         assert observed == [[15], [25], [25, 33]]
+        assert promotion_attempts == (2 if fault == 'gate briefly busy' else 1)
         assert not running and report['signedHandoff']['durableStop'] == 'passed'
         assert 'desktop UI relaunch' not in report['untested']
         assert 'Settings updater initiating desktop relaunch' in report['untested']
     else:
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError) as caught:
             upgrade.check_installed_handoff(module, observer, report)
         assert 'signedHandoff' not in report and 'desktop UI relaunch' in report['untested']
+        if fault == 'menu and cleanup fail':
+            assert str(caught.value) == 'service loaded'
+            assert report['handoffVerificationError'] == 'RuntimeError: menu hidden'
+        if fault == 'gate stuck':
+            assert 'exclusive update gate' in str(caught.value)
     assert stopped == (fault != 'first identity')
-    assert not running and exclusion.closed
+    assert running == ({25, 33} if fault == 'gate stuck' else set())
+    assert exclusion.closed and not controller_claimed
 
 
 @pytest.mark.parametrize('baseline_team,final_team', [('OTHER12345', 'OTHER12345'), ('TEAM123456', 'OTHER12345')])

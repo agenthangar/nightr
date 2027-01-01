@@ -6,10 +6,12 @@ import NightrCore
 @main struct NightrApp {
     @MainActor static func main() {
         if let refresh = DesktopServiceRefreshInvocation(arguments: CommandLine.arguments) {
-            guard refresh == .refresh else { exit(1) }
             Task {
-                do { try await ServiceRefresh.run(includeLogin: true); exit(0) }
-                catch {
+                do {
+                    let budget = try refresh.budget(environment: ProcessInfo.processInfo.environment)
+                    try await ServiceRefresh.runInstalled(budget: budget)
+                    exit(0)
+                } catch {
                     FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
                     exit(1)
                 }

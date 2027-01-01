@@ -264,6 +264,17 @@ struct SettingsView: View {
             if dismiss { close() }
             return true
         } catch {
+            if let committed, store.canFinishSaveWithPendingRemoval(committed, error: error) {
+                // Only login removal is unfinished. The update can continue
+                // while ordinary Settings stays open with Retry Save.
+                saveAutomaticUpdates(automaticUpdatesDraft)
+                let detail = error is ControllerUnavailableError
+                    ? "Open Nightr from Applications, then retry removal in Settings."
+                    : error.localizedDescription
+                self.error = Self.pendingLoginNotice + " " + detail
+                saveFocused = true
+                return !dismiss
+            }
             if !loginRemovalFinished, let committed {
                 self.error = "Settings saved; " + (committed.loginRemovalPending ? "login removal incomplete. " : "controller update incomplete. ") + error.localizedDescription
             } else { self.error = error.localizedDescription }
