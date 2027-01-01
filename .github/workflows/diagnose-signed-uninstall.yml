@@ -1,0 +1,108 @@
+name: Diagnose signed uninstall failure (#66)
+on:
+  push:
+    branches: [ci/nightr-66-signed-uninstall]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'agenthangar/nightr'
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      NIGHTR_TEAM_ID: ${{ vars.NIGHTR_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Retrieve the exact failed candidate for diagnosis
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/agenthangar/nightr/actions/artifacts/18388543170/zip > "$RUNNER_TEMP/nightr-candidate.zip"
+          python3 - <<'PY'
+          import hashlib, json, os, zipfile
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          archive = root / "nightr-candidate.zip"
+          with archive.open("rb") as stream:
+              assert hashlib.file_digest(stream, "sha256").hexdigest() == "18fb81cd421573e2429db047893fcdb665aea561e1865cff7437317216754ec1"
+          with zipfile.ZipFile(archive) as package:
+              package.extract("Nightr-0.1.6-universal.dmg", root)
+              manifest = json.loads(package.read("nightr-release.json"))
+              receipt = json.loads(package.read("installer-acceptance.json"))
+          with (root / "Nightr-0.1.6-universal.dmg").open("rb") as image:
+              assert hashlib.file_digest(image, "sha256").hexdigest() == manifest["asset"]["sha256"]
+          assert receipt["commit"] == "684fd792b8b12fb06cafdbb93cf7b54f152db48e"
+          assert receipt["runID"] == "53106568512" and receipt["guardedUninstall"] == "started"
+          print("Verified the reported failed candidate; diagnostic only.", flush=True)
+          PY
+      - name: Observe the signed removal coordinator's native error
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          from unittest.mock import patch
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import check_installer
+
+          check_installer.require_disposable(True)
+          execve = os.execve
+          # Use the same installed interpreter and sealed coordinator. Add only
+          # a stderr observer. All consent, Stop, authorization, signing and
+          # service-exclusion checks still run; leave the installed bytes intact.
+          observer = """
+          import importlib.util, subprocess, sys, time
+
+          spec = importlib.util.spec_from_file_location(
+              "diagnostic_coordinator",
+              "/Applications/Nightr.app/Contents/Resources/libexec/nightr_install.py")
+          installer = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = installer
+          spec.loader.exec_module(installer)
+          coordinate = installer.coordinate
+
+          def observed_coordinate(action):
+              started = time.monotonic()
+              try:
+                  return coordinate(action)
+              except installer.InstallError as error:
+                  cause = error.__cause__
+                  if action == "unregister-services" and isinstance(cause, subprocess.CalledProcessError):
+                      print("Native removal error:", (cause.stderr or "").strip()[-2048:],
+                            file=sys.stderr, flush=True)
+                  raise
+              finally:
+                  print(f"Nightr diagnostic: {action} took {time.monotonic() - started:.2f}s",
+                        file=sys.stderr, flush=True)
+
+          installer.coordinate = observed_coordinate
+          raise SystemExit(installer.main(["uninstall"]))
+          """
+
+          def observe_child(path, argv, env):
+              assert (path, argv) == (check_installer.LINK, [str(check_installer.LINK), "uninstall"])
+              runtime = check_installer.installer.APP / "Contents/Resources/runtime/bin/python3"
+              execve(runtime, [str(runtime), "-I", "-c", observer], env)
+
+          with patch.object(check_installer.os, "execve", observe_child):
+              raise SystemExit(check_installer.main([
+                  "--disposable-github-runner", "--dmg", str(Path(os.environ["RUNNER_TEMP"]) / "Nightr-0.1.6-universal.dmg"),
+                  "--team-id", os.environ["NIGHTR_TEAM_ID"], "--version", "0.1.6",
+                  "--report", "diagnostic/installer-acceptance.json"]))
+          PY
+      - name: Retain the diagnostic receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightr-66-signed-uninstall-diagnostic
+          path: diagnostic/installer-acceptance.json
+          if-no-files-found: warn
+          retention-days: 7
