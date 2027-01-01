@@ -10,7 +10,7 @@ import Glibc
 @testable import NightrCore
 
 private let syntheticServiceManagementDomain = "SMAppServiceErrorDomain"
-private let syntheticJobNotFoundCode = 4
+private let syntheticJobNotFoundCode = 6
 
 private func syntheticJobNotFoundError(
     domain: String = syntheticServiceManagementDomain, code: Int = syntheticJobNotFoundCode
@@ -193,6 +193,48 @@ final class DesktopRegistrationTests: XCTestCase {
             XCTAssertEqual(login.status, finalStatus)
             XCTAssertEqual(helper.actions, [])
         }
+    }
+
+    @MainActor func testRemovalInventorySkipsOnlyServicesStillReportedMissing() async throws {
+        let helper = FakeDesktopService("helper", .notFound)
+        let main = FakeDesktopService("menu bar", .notFound)
+        let agent = FakeDesktopService("login agent", .requiresApproval)
+        var inventoryReads: [String] = []
+        var authorizationCount = 0
+        try await DesktopServiceRemoval.remove(helper: helper, login: [main, agent], authorizeChanges: {
+            authorizationCount += 1
+        }, inventoryConfirmsAbsence: { service in
+            inventoryReads.append(service.name)
+            return true
+        }, unregister: { service in
+            XCTAssertTrue(service === agent)
+            try service.unregister()
+        }, observePower: { status in
+            XCTAssertEqual(status, .notFound)
+            return (false, false)
+        })
+        XCTAssertEqual(inventoryReads, [main.name, helper.name])
+        XCTAssertEqual(authorizationCount, 3)
+        XCTAssertEqual(main.actions + helper.actions, [])
+        XCTAssertEqual(agent.actions, ["unregister"])
+        XCTAssertEqual(agent.status, .notRegistered)
+    }
+
+    @MainActor func testRemovalInventoryDoesNotAcceptAPermissionError() async throws {
+        let helper = FakeDesktopService("helper", .enabled)
+        let main = FakeDesktopService("menu bar", .requiresApproval)
+        let agent = FakeDesktopService("login agent", .enabled)
+        main.unregisterError = syntheticJobNotFoundError(code: 1)
+        main.statusBeforeUnregisterFailure = .notFound
+        do {
+            try await DesktopServiceRemoval.remove(helper: helper, login: [main, agent], authorizeChanges: {},
+                inventoryConfirmsAbsence: { _ in true }, observePower: { _ in (false, false) })
+            XCTFail("An attempted unregister must not convert a permission error into absence")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Could not disable menu bar"))
+        }
+        XCTAssertEqual(main.actions, ["unregister"])
+        XCTAssertEqual(agent.actions + helper.actions, [])
     }
 
     @MainActor func testRollbackAcceptsJobNotFoundAfterConfirmingAbsence() async throws {

@@ -1172,7 +1172,7 @@ class PackageHost:
         self.guard.touch(mode=0o755)
         self.installed_at += 10
 
-    def invoke(self, action, *, answer=None, status=0):
+    def invoke(self, action, *, answer=None, status=0, json_output=True):
         def respond():
             assert answer is not None and not self.events, "unexpected interactive prompt"
             self.events.append("consent")
@@ -1180,11 +1180,14 @@ class PackageHost:
 
         self.action = action
         installer.sys.stdin.readline = respond
-        actual = installer.main([action, "--json"])
+        actual = installer.main([action, *(["--json"] if json_output else [])])
         output = self.capsys.readouterr()
         assert actual == status, output
         assert not self.held
         assert self.config.read_bytes() == self.preferences
+        if not json_output:
+            assert status and not output.out
+            return output, output.err
         result = json.loads(output.out)
         if status:
             assert result["error"]
@@ -1612,6 +1615,7 @@ def test_uninstall_requires_affirmative_consent(package_host, reply):
 
 REMOVAL_EVENTS = ["consent", "authorize", "uninstall-check", "stop", "prepare-update", "close-for-removal",
                   "uninstall-check-services", "unregister-services", "uninstall"]
+UNREGISTER_SERVICES_GUIDANCE = "Review System Settings → General → Login Items, then retry."
 
 
 @pytest.mark.parametrize("owner", ["direct", "homebrew"])
@@ -1661,6 +1665,75 @@ def test_uninstall_stops_at_failed_boundary(package_host, failure):
         last = failure
     assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index(last) + 1]
     assert installer.read_record() == host.record and host.receipt.exists()
+
+
+@pytest.mark.parametrize("json_output", [True, False], ids=["json", "terminal"])
+@pytest.mark.parametrize("operation,service,detail", [
+    ("disable", "Nightr menu bar app", "The operation couldn’t be completed. Operation not permitted"),
+    ("disable", "Nightr background controller",
+     "Die Operation konnte nicht abgeschlossen werden. Error Domain=NSCocoaErrorDomain private=/Users/alice/secret"),
+    ("verify removal of", "Power helper", "macOS could not confirm its registration status."),
+], ids=["menu-bar", "background-controller", "power-helper"])
+def test_uninstall_unregister_native_error_is_sanitized(package_host, operation, service, detail, json_output):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = "unregister-services"
+    host.failure_stderr = (f"nightr: Could not {operation} {service}. {detail} "
+                           f"{UNREGISTER_SERVICES_GUIDANCE}\n")
+    result, progress = host.invoke("uninstall", answer="yes\n", status=1, json_output=json_output)
+    expected = (f"Could not {operation} {service}. Nightr is still installed and protection is Off. "
+                "If Nightr appears in System Settings → General → Login Items, review its entries before retrying "
+                "nightr uninstall. If macOS still cannot confirm removal, report the error.")
+    if json_output:
+        assert result["error"] == expected
+        diagnostics = result["error"]
+    else:
+        assert result.err.splitlines()[-1] == "nightr: " + expected
+        diagnostics = result.err
+    assert detail not in diagnostics + progress and "private=/Users/alice/secret" not in diagnostics + progress
+    assert "Command failed" not in diagnostics
+    assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index("unregister-services") + 1]
+    assert host.app.exists() and host.guard.exists() and host.receipt.exists()
+    assert installer.read_record() == host.record
+    assert (host.state / "runtime/stop.json").read_bytes() == b'"877dedda-245d-4c6c-83ab-f3932d3fc663"'
+    assert host.config.read_bytes() == host.preferences
+
+
+@pytest.mark.parametrize("stderr", [
+    "nightr: unrelated private fixture detail\n",
+    "nightr: Could not disable Nightr menu bar app. private fixture detail\n",
+    f"nightr: Could not disable Nightr menu bar app. private fixture detail {UNREGISTER_SERVICES_GUIDANCE}\nprivate fixture detail\n",
+    f"nightr: Could not disable Nightr menu bar app. private fixture detail\u2028other output {UNREGISTER_SERVICES_GUIDANCE}\n",
+    "nightr: Could not disable Nightr menu bar app. " + "x" * 513 + f" {UNREGISTER_SERVICES_GUIDANCE}\n",
+], ids=["unrelated", "malformed", "multiline", "control", "overlong"])
+def test_uninstall_unregister_hides_unsafe_or_unrelated_stderr(package_host, stderr):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = "unregister-services"
+    host.failure_stderr = stderr
+    result, output = host.invoke("uninstall", answer="yes\n", status=1)
+    assert "Command failed" in result["error"]
+    assert "Could not disable Nightr menu bar app" not in result["error"]
+    assert "private fixture detail" not in result["error"] + output
+    assert "x" * 100 not in result["error"] + output
+    assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index("unregister-services") + 1]
+    assert host.app.exists() and host.guard.exists() and host.receipt.exists()
+    assert installer.read_record() == host.record
+
+
+@pytest.mark.parametrize("step", ["stop", "prepare-update", "close-for-removal"])
+def test_uninstall_does_not_promote_native_error_for_other_steps(package_host, step):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = step
+    host.failure_stderr = (f"nightr: Could not disable Nightr menu bar app. private fixture detail "
+                           f"{UNREGISTER_SERVICES_GUIDANCE}\n")
+    result, output = host.invoke("uninstall", answer="yes\n", status=1)
+    assert "Command failed" in result["error"]
+    assert "Could not disable Nightr menu bar app" not in result["error"] + output
+    assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index(step) + 1]
+    assert host.app.exists() and host.guard.exists() and host.receipt.exists()
+    assert installer.read_record() == host.record
 
 
 def test_uninstall_clean_shutdown_refusal_keeps_off_and_services(package_host):

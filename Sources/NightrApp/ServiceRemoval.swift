@@ -36,6 +36,8 @@ import NightrPowerClient
         try await DesktopServiceRemoval.remove(helper: DesktopSetup.helperService(), login: DesktopSetup.loginServices(),
             authorizeChanges: {
                 try checkAuthorization(authorization, file: file, team: team)
+            }, inventoryConfirmsAbsence: { service in
+                authorization.registrationAbsence?.services.contains(service.kind) == true
             }, unregister: unregister, observePower: { status in
                 switch status {
                 case .enabled:

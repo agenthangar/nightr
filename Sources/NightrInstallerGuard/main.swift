@@ -362,4 +362,21 @@ do {
     // The operation must return and release its transaction locks before the
     // app can acquire its controller lock.
     if try completeGuardOperation() { reopenDesktopApp() }
-} catch { fputs("Nightr installer guard refused the operation: \(error)\n", stderr); exit(78) }
+} catch InstallGuardError.serviceRegistrationUnconfirmed {
+    fputs("macOS could not confirm Nightr service removal. Nightr is still installed. "
+          + "If Nightr appears in System Settings → General → Login Items, review its entries before retrying nightr uninstall. "
+          + "If macOS still cannot confirm removal, report the error.\n", stderr)
+    exit(78)
+} catch InstallGuardError.backgroundItemInventoryUnavailable {
+    fputs("macOS did not provide a complete background-item inventory. Nightr is still installed. "
+          + "Retry nightr uninstall. If the error persists, report it with your macOS version.\n", stderr)
+    exit(78)
+} catch InstallGuardError.serviceRegisteredForAnotherUser {
+    fputs("macOS lists an active or unconfirmed Nightr service for another account. Nightr is still installed. "
+          + "In that account, turn off Launch at login in Nightr Settings and review its Login Items. "
+          + "Once macOS confirms cleanup, retry nightr uninstall from the original account.\n", stderr)
+    exit(78)
+} catch {
+    fputs("Nightr installer guard refused the operation: \(error)\n", stderr)
+    exit(78)
+}

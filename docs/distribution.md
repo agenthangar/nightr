@@ -85,8 +85,7 @@ On first use, macOS can return `notFound` for a login job that was never
 registered. Nightr still requests removal. It accepts only a successful
 request or ServiceManagement’s specific `kSMErrorJobNotFound` reply, followed
 by a fresh `notRegistered` or `notFound` status. Other errors, missing bundle
-files and contradictory status remain failures. The same rule applies to
-rollback and service removal during uninstall.
+files and contradictory status remain failures. The same rule applies to rollback.
 
 ## Package ownership and updates
 
@@ -529,9 +528,23 @@ authorization to the boot, process, payload and both claims. The installed
 app checks that authorization before removing login services and then the
 helper. A loaded helper must confirm inactivity and restoration over signed
 XPC. An absent helper requires independent launchd and power journal checks.
-Those checks prove inactivity only. If macOS cannot find a login item or
-helper, removal still requires an unregister acknowledgement or the explicit
-“already unregistered” result before deleting the package.
+Those checks prove inactivity only. If Service Management reports `notFound`,
+the guard can confirm the exact item is inactive or absent using macOS’s
+read-only background-item inventory. Removal requires a recognized result
+covering the requesting user and system scopes. The guard checks again before
+moving the app. An enabled, pending or uncertain Nightr registration that
+macOS reports for another account blocks removal; the requesting account
+cannot clear it. The inventory has no record count or completeness marker,
+so Nightr cannot independently confirm that macOS reported every account.
+A disabled record left after unregistration, or a record that only tracks
+Nightr's background activity, does not by itself block removal. Uninstall
+still requires the normal unregister confirmation for enabled or pending
+services and when the inventory cannot confirm a specific service is inactive
+or absent. An enabled or pending registration still in the inventory after
+that confirmation blocks removal. A permission error alone cannot authorize
+deletion. If macOS cannot provide a recognized inventory or confirm cleanup,
+the package stays installed and protection stays Off. If retrying still fails,
+report the error and the macOS version.
 
 An offline Stop preserves any outstanding power restoration, including an
 ambiguous 0.1.5 shutdown. If a live owner cannot verify restoration during
@@ -560,6 +573,9 @@ ownership file or cask receipt by hand.
    The guard can finish an authorized system removal. If it instead reports a
    rollback with the original app intact, run `nightr uninstall` again and
    confirm. Stop on any other refusal.
+   An interruption before staging requires fresh inventory confirmation of
+   all services. If macOS cannot confirm that state, removal stops; run
+   `nightr uninstall` to confirm the package and check the services again.
 2. If the app and guard are gone, the original account's ownership record
    and Homebrew receipt can still block a fresh install. The guard cannot
    remove those as root. To finish cleanup, temporarily restore the installed
@@ -774,6 +790,11 @@ Stop must survive. The machine lock inodes must match across all phases.
 and `retainedMachineLocks` are required when acquiring new signed candidates.
 This does not exercise `nightr reinstall` against an unpublished release.
 
+Fresh GitHub-hosted macOS 26 and 27 runners repeat this lifecycle on the same
+signed DMG, with no access to the signing environment. Each job checks its
+download against the candidate manifest and original acceptance receipt and
+retains the macOS version, artifact ID, DMG digest and its own installer report.
+
 Installed CLI `--version`/`--help` and the native bundled Python's isolated SSL
 import run with temporary HOME/XDG paths. On a fresh installation of the current
 candidate, `nightr setup --check` must exit 1 with the helper setup guidance.
@@ -787,6 +808,8 @@ an authorized helper and the separate version-changing upgrade are outside this 
 Run the following checks on the release revision before publishing.
 
 1. Require the PR checks, Python coverage, native tests and preview regressions.
+   Keep native presentation checks on the designated preview runner; signed
+   builds repeat the headless tests.
    [Desktop checks](../scripts/check_desktop_tests.py) require explicit passes for
    battery cutoff and restoration ordering, cancellation, AC recovery, wake,
    setup choices, Location requests, delayed or denied responses, update
@@ -800,8 +823,9 @@ Run the following checks on the release revision before publishing.
    the prior release. The registration, cold launch, boot identity and journal
    tests exercise these contracts without changing system services or rebooting.
 2. Verify the notarized universal DMG, signed app and package, clean installation,
-   same-package reinstall, guarded removal and installation after removal on
-   a disposable runner.
+    same-package reinstall, guarded removal and installation after removal on
+    the disposable macOS 15, 26 and 27 runners. Require the newer runners'
+    provenance to identify the same candidate artifact and DMG digest.
 3. Verify a version-changing managed upgrade from the prior public release on a
    fresh runner. Check the source revision and DMG SHA-256 against the candidate.
    The installed baseline supplies the coordinator. To exercise a changed updater,
