@@ -115,7 +115,7 @@ jobs:
         run: |
           python3 -m pip install -r requirements-dev.txt
           python3 -m pytest --cov --cov-fail-under=97 --junitxml=python-results.xml
-          swift test 2>&1 | tee swift-results.log
+          swift test --skip '(^|[./])PresentationTests([./]|$)' 2>&1 | tee swift-results.log
           python3 scripts/check_desktop_tests.py python-results.xml swift-results.log
           MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -typecheck scripts/observe_handoff.swift
           python3 scripts/check_terminal.py --binary .build/debug/nightr-native
@@ -183,6 +183,77 @@ jobs:
             echo "::error::The requested battery lab is unregistered. See docs/battery-lab.md."
             exit 1
           fi
+
+  installer-acceptance:
+    # Exercise the same package on newer service inventory versions without
+    # handing out signing credentials or authorizing any Nightr services.
+    needs: candidate
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      VERSION: ${{ inputs.version }}
+      NIGHTR_TEAM_ID: ${{ vars.NIGHTR_TEAM_ID }}
+      CANDIDATE_ARTIFACT_ID: ${{ needs.candidate.outputs.candidate-artifact }}
+      INSTALLER_RUNNER: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.candidate-artifact }}
+          merge-multiple: true
+          path: candidate
+      - name: Bind this runner to the accepted signed package
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          /usr/bin/sw_vers
+          mkdir -p acceptance
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from check_upgrade import load_candidate
+          from fetch_upgrade_candidates import candidate_report
+
+          candidate = Path("candidate")
+          version, commit, run_id = (os.environ[key] for key in ("VERSION", "GITHUB_SHA", "GITHUB_RUN_ID"))
+          manifest = load_candidate(candidate / "nightr-release.json",
+                                    candidate / f"Nightr-{version}-universal.dmg", version)
+          if manifest["teamID"] != os.environ["NIGHTR_TEAM_ID"]:
+              raise ValueError("Candidate signing team differs from release configuration")
+          candidate_report(candidate / "installer-acceptance.json", version, commit, run_id)
+          os_version = subprocess.check_output(["/usr/bin/sw_vers", "-productVersion"], text=True).strip()
+          expected_major = {"macos-26": "26", "xcode-27": "27"}[os.environ["INSTALLER_RUNNER"]]
+          if os_version.split(".", 1)[0] != expected_major:
+              raise ValueError(f"Installer acceptance expected macOS {expected_major}; runner is {os_version}")
+          Path("acceptance/provenance.json").write_text(json.dumps({
+              "commit": commit, "runID": run_id, "version": version,
+              "artifactID": int(os.environ["CANDIDATE_ARTIFACT_ID"]),
+              "dmgSHA256": manifest["asset"]["sha256"],
+              "osVersion": os_version
+          }, indent=2) + "\n")
+          PY
+      - name: Accept signed package on this disposable runner
+        run: |
+          python3 scripts/check_installer.py --disposable-github-runner --dmg "candidate/Nightr-$VERSION-universal.dmg" --team-id "$NIGHTR_TEAM_ID" --version "$VERSION" --report acceptance/installer-acceptance.json
+      - name: Retain version-specific installer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightr-installer-${{ matrix.os }}-${{ inputs.version }}-${{ github.sha }}-${{ github.run_id }}
+          path: acceptance/*.json
+          if-no-files-found: warn
+          retention-days: 14
 
   battery-acceptance:
     needs: candidate

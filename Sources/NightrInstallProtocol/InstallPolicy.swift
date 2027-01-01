@@ -46,6 +46,9 @@ public struct InstallMarker: Codable, Equatable {
 }
 public enum InstallGuardError: Error, Equatable {
     case invalidRequest, invalidMarker, transactionExists, ownerMismatch, liveController, invalidPhase, packageMismatch, incompleteInstallation, unsafeFile, invalidSignature, systemFailure, unrelatedCommand
+    case serviceRegistrationUnconfirmed
+    case backgroundItemInventoryUnavailable
+    case serviceRegisteredForAnotherUser
 }
 public enum InstallPolicy {
     public static func validateOwner(_ owner: InstallOwner) throws {

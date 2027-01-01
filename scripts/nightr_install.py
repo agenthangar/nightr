@@ -36,6 +36,16 @@ GLOBAL_LOCK = Path("/Library/Application Support/Nightr/update.lock")
 CONTROLLER_LOCK = GLOBAL_LOCK.parent / "controller.lock"
 ROOT_MARKER = GLOBAL_LOCK.parent / "install-transaction.json"
 INSTALL_GUARD = Path("/Library/PrivilegedHelperTools/ai.nightr.installguard")
+UNREGISTER_SERVICES_GUIDANCE = "Review System Settings → General → Login Items, then retry."
+UNINSTALL_SERVICE_RETRY = (
+    "Nightr is still installed and protection is Off. If Nightr appears in System Settings → General → Login Items, "
+    "review its entries before retrying nightr uninstall. If macOS still cannot confirm removal, report the error."
+)
+UNREGISTER_SERVICES_ERROR_PATTERN = re.compile(
+    r"nightr: Could not (disable|verify removal of) "
+    r"(Nightr menu bar app|Nightr background controller|Power helper)\. "
+    r"[^\x00-\x1f\x7f-\x9f\u2028\u2029]{1,512} " + re.escape(UNREGISTER_SERVICES_GUIDANCE) + r"\n"
+)
 
 class InstallError(RuntimeError):
     pass
@@ -376,6 +386,24 @@ def coordinate(action):
     output = run(command, timeout=90, env_updates={"NIGHTR_FINISH_UPDATE_SECONDS": "90"})
     if output and output.strip():
         phase(output.strip())
+
+
+def coordinate_unregister_services():
+    try:
+        coordinate("unregister-services")
+    except InstallError as error:
+        cause = error.__cause__
+        if not isinstance(cause, subprocess.CalledProcessError) or cause.returncode != 1:
+            raise
+        detail = cause.stderr
+        # Match the fixed native shape, but never forward its localized NSError
+        # reason: it can contain private paths or other sensitive detail.
+        match = UNREGISTER_SERVICES_ERROR_PATTERN.fullmatch(detail) if isinstance(detail, str) else None
+        if match is None:
+            raise
+        operation, service = match.groups()
+        raise InstallError(f"Could not {operation} {service}. {UNINSTALL_SERVICE_RETRY}") from error
+
 
 def authorize_package(*, require_reuse=False):
     if not sys.stdin.isatty():
@@ -1238,7 +1266,7 @@ def uninstall_package():
                 installed.check_owner()
                 remove_guard("uninstall-check-services", *installed.confirmation())
                 phase("Unregistering Nightr services…")
-                coordinate("unregister-services")
+                coordinate_unregister_services()
                 installed.check_owner()
                 # Never release either machine gate between unregistering the
                 # services and publishing the protected removal marker.

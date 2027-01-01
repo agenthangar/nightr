@@ -111,6 +111,27 @@ private func helperIsUnloaded() throws -> Bool {
     return try UninstallHelperProof.unloaded(exitStatus: status, output: data)
 }
 
+/// Confirm registrations across accounts using the OS's separate read-only
+/// inventory. SMAppService reports login registrations for the requesting user
+/// and may refuse unregister for an already absent item.
+private func backgroundItemInventory(ownerUID: UInt32) throws -> UninstallBackgroundItemInventory {
+    let process = systemCommand("/usr/bin/sfltool", ["dumpbtm"])
+    let errors = Pipe()
+    process.standardError = errors
+    var data = Data()
+    let status = try UninstallReceipt.readOutput(from: process, seconds: 5, maximumBytes: 2 * 1024 * 1024) {
+        data.append(contentsOf: $0)
+    }
+    // Any diagnostic invalidates the observation. Never block on another
+    // process retaining a writer, or retain or print the inventory itself.
+    let errorFD = errors.fileHandleForReading.fileDescriptor
+    var byte: UInt8 = 0
+    guard status == 0, fcntl(errorFD, F_SETFL, O_NONBLOCK) == 0, read(errorFD, &byte, 1) == 0 else {
+        throw InstallGuardError.serviceRegistrationUnconfirmed
+    }
+    return try UninstallBackgroundItemInventory.inspect(data, ownerUID: ownerUID)
+}
+
 /// The daemon holds this lock for its lifetime. A loaded daemon must prove
 /// inactivity over signed XPC; independently refuse any on-disk lease, old
 /// or new. The separate reset-UID records are durable user observations.
@@ -236,9 +257,11 @@ func checkUninstallServices(_ store: RootStore, update: Int32, controller: Int32
     let power = try verifyPowerJournal(requireUnlocked: unloaded)
     defer { if let power { close(power) } }
     if unloaded { try require(try helperIsUnloaded()) }
+    let inventory = try? backgroundItemInventory(ownerUID: owner.uid)
+    let absence = try UninstallRegistrationAbsence(checking: inventory, helperUnloaded: unloaded)
     try require(try lockOwner(update) == owner && lockOwner(controller) == owner && managedControllerIsExclusive(controller))
     let authorization = UninstallServiceAuthorization(payload: payload, owner: owner,
-        issuedAt: DispatchTime.now().uptimeNanoseconds, helperUnloaded: unloaded)
+        issuedAt: DispatchTime.now().uptimeNanoseconds, helperUnloaded: unloaded, registrationAbsence: absence)
     try saveRecord(authorization, name: authorizationName, store: store, mode: 0o644)
 }
 
@@ -260,9 +283,10 @@ private func freshRemoval(_ store: RootStore, update: Int32, controller: Int32, 
     var transaction = UninstallTransaction(authorization)
     try saveRecord(transaction, name: removalName, store: store)
     do {
+        let inventory = try? backgroundItemInventory(ownerUID: transaction.owner.uid)
         try transaction.authorizePublished(using: authorization, updateOwner: lockOwner(update),
             controllerOwner: lockOwner(controller), controllerExclusive: managedControllerIsExclusive(controller),
-            now: DispatchTime.now().uptimeNanoseconds)
+            now: DispatchTime.now().uptimeNanoseconds, inventory: inventory)
     } catch {
         try require(unlinkat(store.directory, removalName, 0) == 0 && fsync(store.directory) == 0)
         throw error
@@ -271,7 +295,8 @@ private func freshRemoval(_ store: RootStore, update: Int32, controller: Int32, 
     return transaction
 }
 
-private func stagePayload(_ record: UninstallRecord, store: RootStore) throws {
+private func stagePayload(_ transaction: UninstallTransaction, store: RootStore, recovering: Bool) throws {
+    let record = transaction.payload
     let applications = open("/Applications", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     try require(applications >= 0)
     defer { close(applications) }
@@ -279,6 +304,10 @@ private func stagePayload(_ record: UninstallRecord, store: RootStore) throws {
     try require(fstat(applications, &directory) == 0 && directory.st_uid == 0 && directory.st_mode & 0o002 == 0)
     let original = try verifiedPayload()
     try record.authorizePayload(device: original.device, inode: original.inode)
+    // Even an authorized interruption may outlive the earlier inventory.
+    // Require fresh evidence whenever the original app is still in place.
+    try transaction.verifyRegistrationInventory(try? backgroundItemInventory(ownerUID: transaction.owner.uid),
+                                                recoveringUnstaged: recovering)
     try require(try appIdentity(appName, in: applications) == original)
     try requireNoAppProcesses(includeHelper: true)
     try require(renameatx_np(applications, appName, store.directory, stagedName, UInt32(RENAME_EXCL)) == 0)
@@ -311,13 +340,13 @@ private func validateStagedTree(device: UInt64) throws {
     if let enumerationError { throw enumerationError }
 }
 
-private func removePayload(_ initial: UninstallTransaction, store: RootStore) throws {
+private func removePayload(_ initial: UninstallTransaction, store: RootStore, recovering: Bool) throws {
     try require(initial.authorized)
     var transaction = initial
     let record = initial.payload
     if try !absent(appPath) {
         try require(try !record.staged && absent(stagedName, in: store.directory))
-        try stagePayload(record, store: store)
+        try stagePayload(transaction, store: store, recovering: recovering)
     }
     if try !absent(stagedName, in: store.directory) {
         let staged = try appIdentity(stagedName, in: store.directory)
@@ -387,7 +416,7 @@ func uninstall(_ store: RootStore, update: Int32, controller: Int32, confirmatio
         }
         let record = transaction.payload
         if !record.payloadRemoved {
-            do { try removePayload(transaction, store: store) }
+            do { try removePayload(transaction, store: store, recovering: recovering) }
             catch {
                 // There is nothing to recover if staging never took place and
                 // the same intact app remains at its original location.

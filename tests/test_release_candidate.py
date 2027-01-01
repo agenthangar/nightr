@@ -544,6 +544,26 @@ def test_candidate_workflow_has_no_publish_authority_and_pins_dispatch():
     assert all(value in upload['with']['name'] for value in ['inputs.version', 'github.sha', 'github.run_id'])
 
 
+def test_newer_installer_acceptance_uses_the_same_artifact_without_signing_secrets():
+    import yaml
+    workflow = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
+    acceptance = workflow['jobs']['installer-acceptance']
+    assert acceptance['needs'] == 'candidate'
+    assert acceptance['if'] == "github.ref == 'refs/heads/main'"
+    assert 'environment' not in acceptance and 'secrets.' not in str(acceptance)
+    assert acceptance['strategy']['matrix']['os'] == ['macos-26', 'xcode-27']
+    assert acceptance['runs-on'] == '${{ matrix.os }}'
+    checkout, _, download, verify, install, retain = acceptance['steps']
+    assert checkout['with'] == {'ref': '${{ github.sha }}', 'persist-credentials': False}
+    assert download['with']['artifact-ids'] == '${{ needs.candidate.outputs.candidate-artifact }}'
+    assert 'load_candidate(' in verify['run'] and 'candidate_report(' in verify['run']
+    assert acceptance['env']['INSTALLER_RUNNER'] == '${{ matrix.os }}'
+    assert 'if os_version.split(".", 1)[0] != expected_major:' in verify['run']
+    assert 'scripts/check_installer.py --disposable-github-runner' in install['run']
+    assert retain['if'] == 'always()'
+    assert retain['with']['path'] == 'acceptance/*.json'
+
+
 @pytest.mark.parametrize('install_timeout', [False, True])
 @pytest.mark.parametrize('diagnostic', ['captured', 'failed', 'timeout'])
 def test_installer_failure_captures_bounded_log_without_replacing_original(tmp_path, monkeypatch, install_timeout, diagnostic):

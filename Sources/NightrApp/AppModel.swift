@@ -8,6 +8,7 @@ import ServiceManagement
 import UserNotifications
 import NightrCore
 import NightrController
+import NightrInstallProtocol
 import NightrPlatform
 import NightrPowerClient
 import NightrPowerProtocol
@@ -369,7 +370,7 @@ import NightrPowerProtocol
     static let approvalGuidance = "“Launch Nightr at login” is saved and waiting for approval. Review System Settings → General → Login Items."
     static var helperStatus: DesktopServiceStatus { helperService().status }
     static func helperService() -> MacDesktopService {
-        MacDesktopService(name: "Power helper", service: .daemon(plistName: "ai.nightr.powerhelper.plist"),
+        MacDesktopService(name: "Power helper", kind: .powerHelper, service: .daemon(plistName: "ai.nightr.powerhelper.plist"),
                           requiredPaths: ["Contents/Library/LaunchDaemons/ai.nightr.powerhelper.plist", "Contents/MacOS/nightr-powerhelper"])
     }
     static func helper() throws {
@@ -468,8 +469,8 @@ import NightrPowerProtocol
     }
     static var loginPending: Bool { loginServices().contains { $0.status == .requiresApproval } }
     static func loginServices() -> [MacDesktopService] {
-        [MacDesktopService(name: "Nightr menu bar app", service: .mainApp, requiredPaths: ["Contents/MacOS/NightrApp"]),
-         MacDesktopService(name: "Nightr background controller", service: .agent(plistName: "ai.nightr.agent.plist"),
+        [MacDesktopService(name: "Nightr menu bar app", kind: .menuBarApp, service: .mainApp, requiredPaths: ["Contents/MacOS/NightrApp"]),
+         MacDesktopService(name: "Nightr background controller", kind: .loginAgent, service: .agent(plistName: "ai.nightr.agent.plist"),
                            requiredPaths: ["Contents/Library/LaunchAgents/ai.nightr.agent.plist", "Contents/MacOS/NightrApp"]) {
              try ServiceRefreshJournal.recordLoginBuild(PowerServiceBuild.current, in: NightrPaths.runtime)
          }]
@@ -498,11 +499,13 @@ import NightrPowerProtocol
 }
 @MainActor final class MacDesktopService: DesktopServiceRegistration {
     let name: String
+    let kind: UninstallServiceKind
     let service: SMAppService
     let requiredPaths: [String]
     private let recordEnabled: () throws -> Void
-    init(name: String, service: SMAppService, requiredPaths: [String], recordEnabled: @escaping () throws -> Void = {}) {
-        self.name = name; self.service = service; self.requiredPaths = requiredPaths
+    init(name: String, kind: UninstallServiceKind, service: SMAppService, requiredPaths: [String],
+         recordEnabled: @escaping () throws -> Void = {}) {
+        self.name = name; self.kind = kind; self.service = service; self.requiredPaths = requiredPaths
         self.recordEnabled = recordEnabled
     }
     func recordNewRegistration() throws { try recordEnabled() }

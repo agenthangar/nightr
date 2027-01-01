@@ -41,6 +41,7 @@ final class UninstallPolicyTests: XCTestCase {
         let authorization = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900, helperUnloaded: true)
         let saved = try JSONDecoder().decode(UninstallServiceAuthorization.self, from: JSONEncoder().encode(authorization))
         XCTAssertEqual(saved, authorization)
+        XCTAssertNil(saved.registrationAbsence)
         try saved.validate(teamID: "ABCDEFGHIJ", version: "0.1.5", now: 901)
         XCTAssertThrowsError(try saved.validate(teamID: "ABCDEFGHIJ", version: "0.1.5", now: 120_000_000_901))
         XCTAssertThrowsError(try saved.validate(teamID: "ABCDEFGHIJ", version: "0.1.5", now: 899))
@@ -57,30 +58,176 @@ final class UninstallPolicyTests: XCTestCase {
         let other = InstallOwner(pid: 129, uid: 501, processStartSeconds: 21, processStartMicroseconds: 1,
                                  bootID: owner.bootID)
         let authorization = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900, helperUnloaded: true)
+        let observed = UninstallBackgroundItemInventory(absentServices: Set(UninstallServiceKind.allCases), otherUserServices: [])
         var transaction = UninstallTransaction(authorization)
         for claims: (InstallOwner?, InstallOwner?, Bool) in [(nil, owner, true), (owner, nil, true),
                                                             (other, owner, true), (owner, other, true), (owner, owner, false)] {
             XCTAssertThrowsError(try transaction.authorizePublished(using: authorization, updateOwner: claims.0,
-                controllerOwner: claims.1, controllerExclusive: claims.2, now: 901))
+                controllerOwner: claims.1, controllerExclusive: claims.2, now: 901, inventory: observed))
             XCTAssertFalse(transaction.authorized)
         }
         let replacement = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900, helperUnloaded: true)
         XCTAssertThrowsError(try transaction.authorizePublished(using: replacement, updateOwner: owner,
-            controllerOwner: owner, controllerExclusive: true, now: 901))
+             controllerOwner: owner, controllerExclusive: true, now: 901, inventory: observed))
         XCTAssertThrowsError(try transaction.authorizePublished(using: authorization, updateOwner: owner,
-            controllerOwner: owner, controllerExclusive: true, now: 120_000_000_901))
+             controllerOwner: owner, controllerExclusive: true, now: 120_000_000_901, inventory: observed))
         var interrupted = transaction
         interrupted.payload.staged = true
         XCTAssertThrowsError(try interrupted.validate(teamID: record.teamID, version: record.version))
         try transaction.authorizePublished(using: authorization, updateOwner: owner,
-            controllerOwner: owner, controllerExclusive: true, now: 901)
+             controllerOwner: owner, controllerExclusive: true, now: 901, inventory: observed)
         transaction.payload.staged = true
         let saved = try JSONDecoder().decode(UninstallTransaction.self, from: JSONEncoder().encode(transaction))
         try saved.validate(teamID: record.teamID, version: record.version)
         XCTAssertTrue(saved.authorized)
         XCTAssertThrowsError(try saved.payload.authorizePayload(device: record.device, inode: record.inode + 1))
         XCTAssertThrowsError(try transaction.authorizePublished(using: authorization, updateOwner: owner,
-            controllerOwner: owner, controllerExclusive: true, now: 902))
+             controllerOwner: owner, controllerExclusive: true, now: 902, inventory: observed))
+    }
+
+    func testRegistrationAbsenceMustBeReconfirmedBeforeRemoval() throws {
+        let owner = InstallOwner(pid: 129, uid: 501, processStartSeconds: 20, processStartMicroseconds: 1,
+                                 bootID: "DBA9212E-3B85-42DC-B218-748C13507752")
+        let services: Set<UninstallServiceKind> = [.menuBarApp, .loginAgent]
+        let proof = UninstallRegistrationAbsence(services: services)
+        let authorization = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900,
+            helperUnloaded: false, registrationAbsence: proof)
+        var transaction = UninstallTransaction(authorization)
+
+        let incompleteObservations: [Set<UninstallServiceKind>] = [[], [.menuBarApp], [.menuBarApp, .powerHelper]]
+        for observed in incompleteObservations {
+            XCTAssertThrowsError(try transaction.authorizePublished(using: authorization, updateOwner: owner,
+                controllerOwner: owner, controllerExclusive: true, now: 901,
+                inventory: UninstallBackgroundItemInventory(absentServices: observed, otherUserServices: []))) { error in
+                XCTAssertEqual(error as? InstallGuardError, .serviceRegistrationUnconfirmed)
+            }
+            XCTAssertFalse(transaction.authorized)
+        }
+        let complete = UninstallBackgroundItemInventory(absentServices: services, otherUserServices: [])
+        try transaction.authorizePublished(using: authorization, updateOwner: owner,
+             controllerOwner: owner, controllerExclusive: true, now: 901, inventory: complete)
+        let saved = try JSONDecoder().decode(UninstallTransaction.self, from: JSONEncoder().encode(transaction))
+        XCTAssertTrue(saved.authorized)
+        XCTAssertEqual(saved.registrationAbsence, proof)
+        XCTAssertThrowsError(try saved.verifyRegistrationInventory(
+            UninstallBackgroundItemInventory(absentServices: [.menuBarApp], otherUserServices: [])))
+        try saved.verifyRegistrationInventory(complete)
+    }
+
+    func testKnownOtherUserRegistrationPreventsAuthorizationAndRecovery() throws {
+        let owner = InstallOwner(pid: 129, uid: 501, processStartSeconds: 20, processStartMicroseconds: 1,
+                                 bootID: "DBA9212E-3B85-42DC-B218-748C13507752")
+        let foreign = UninstallBackgroundItemInventory(absentServices: [.loginAgent, .powerHelper],
+                                                       otherUserServices: [.menuBarApp])
+        XCTAssertThrowsError(try UninstallRegistrationAbsence(checking: foreign, helperUnloaded: true)) { error in
+            XCTAssertEqual(error as? InstallGuardError, .serviceRegisteredForAnotherUser)
+        }
+
+        // The current user may have reported notRegistered without any receipt
+        // for their menu bar app. A foreign registration still blocks staging.
+        let observed = UninstallBackgroundItemInventory(absentServices: [.loginAgent, .powerHelper], otherUserServices: [])
+        let proofs: [UninstallRegistrationAbsence?] = [try UninstallRegistrationAbsence(checking: observed, helperUnloaded: false), nil]
+        for proof in proofs {
+            let authorization = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900,
+                helperUnloaded: false, registrationAbsence: proof)
+            var transaction = UninstallTransaction(authorization)
+            XCTAssertThrowsError(try transaction.authorizePublished(using: authorization, updateOwner: owner,
+                controllerOwner: owner, controllerExclusive: true, now: 901, inventory: foreign)) { error in
+                XCTAssertEqual(error as? InstallGuardError, .serviceRegisteredForAnotherUser)
+            }
+            XCTAssertFalse(transaction.authorized)
+            try transaction.authorizePublished(using: authorization, updateOwner: owner,
+                controllerOwner: owner, controllerExclusive: true, now: 902, inventory: observed)
+            let recovered = try JSONDecoder().decode(UninstallTransaction.self, from: JSONEncoder().encode(transaction))
+            XCTAssertTrue(recovered.authorized)
+            XCTAssertThrowsError(try recovered.verifyRegistrationInventory(foreign)) { error in
+                XCTAssertEqual(error as? InstallGuardError, .serviceRegisteredForAnotherUser)
+            }
+            try recovered.verifyRegistrationInventory(observed)
+        }
+    }
+
+    func testUnreadableInventoryBlocksRemovalEvenWithoutAbsenceProof() throws {
+        let owner = InstallOwner(pid: 129, uid: 501, processStartSeconds: 20, processStartMicroseconds: 1,
+                                 bootID: "DBA9212E-3B85-42DC-B218-748C13507752")
+        XCTAssertThrowsError(try UninstallRegistrationAbsence(checking: nil, helperUnloaded: true)) { error in
+            XCTAssertEqual(error as? InstallGuardError, .backgroundItemInventoryUnavailable)
+        }
+        let observed = UninstallBackgroundItemInventory(absentServices: [.powerHelper], otherUserServices: [])
+        let empty = try UninstallRegistrationAbsence(checking: observed, helperUnloaded: false)
+        XCTAssertEqual(empty.services, [])
+        let proofs: [UninstallRegistrationAbsence?] = [empty, nil]
+        for proof in proofs {
+            let authorization = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900,
+                helperUnloaded: false, registrationAbsence: proof)
+            var transaction = UninstallTransaction(authorization)
+            XCTAssertThrowsError(try transaction.authorizePublished(using: authorization, updateOwner: owner,
+                controllerOwner: owner, controllerExclusive: true, now: 901, inventory: nil)) { error in
+                XCTAssertEqual(error as? InstallGuardError, .backgroundItemInventoryUnavailable)
+            }
+            XCTAssertFalse(transaction.authorized)
+            try transaction.authorizePublished(using: authorization, updateOwner: owner,
+                controllerOwner: owner, controllerExclusive: true, now: 902, inventory: observed)
+            let recovered = try JSONDecoder().decode(UninstallTransaction.self, from: JSONEncoder().encode(transaction))
+            XCTAssertThrowsError(try recovered.verifyRegistrationInventory(nil)) { error in
+                XCTAssertEqual(error as? InstallGuardError, .backgroundItemInventoryUnavailable)
+            }
+            try recovered.verifyRegistrationInventory(observed)
+        }
+    }
+
+    func testPositiveRegistrationBlocksAuthorityAndUnstagedRecovery() throws {
+        let owner = InstallOwner(pid: 129, uid: 501, processStartSeconds: 20, processStartMicroseconds: 1,
+                                 bootID: "DBA9212E-3B85-42DC-B218-748C13507752")
+        let proof = UninstallRegistrationAbsence(services: [.menuBarApp, .powerHelper])
+        let authorization = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900,
+            helperUnloaded: true, registrationAbsence: proof)
+        let enabled = UninstallBackgroundItemInventory(absentServices: proof.services, otherUserServices: [],
+                                                       registeredServices: [.loginAgent])
+        let cleaned = UninstallBackgroundItemInventory(absentServices: Set(UninstallServiceKind.allCases),
+                                                       otherUserServices: [])
+        let unresolved = UninstallBackgroundItemInventory(absentServices: proof.services, otherUserServices: [])
+        var transaction = UninstallTransaction(authorization)
+        XCTAssertThrowsError(try transaction.authorizePublished(using: authorization, updateOwner: owner,
+            controllerOwner: owner, controllerExclusive: true, now: 901, inventory: enabled)) { error in
+            XCTAssertEqual(error as? InstallGuardError, .serviceRegistrationUnconfirmed)
+        }
+        XCTAssertFalse(transaction.authorized)
+        try transaction.authorizePublished(using: authorization, updateOwner: owner,
+            controllerOwner: owner, controllerExclusive: true, now: 902, inventory: cleaned)
+        let recovered = try JSONDecoder().decode(UninstallTransaction.self, from: JSONEncoder().encode(transaction))
+        XCTAssertTrue(recovered.authorized)
+        XCTAssertThrowsError(try recovered.verifyRegistrationInventory(enabled, recoveringUnstaged: true)) { error in
+            XCTAssertEqual(error as? InstallGuardError, .serviceRegistrationUnconfirmed)
+        }
+        // A current native acknowledgment can resolve ambiguity under the
+        // machine gates. Recovery cannot rely on that old acknowledgment.
+        try recovered.verifyRegistrationInventory(unresolved)
+        XCTAssertThrowsError(try recovered.verifyRegistrationInventory(unresolved, recoveringUnstaged: true)) { error in
+            XCTAssertEqual(error as? InstallGuardError, .serviceRegistrationUnconfirmed)
+        }
+        try recovered.verifyRegistrationInventory(cleaned, recoveringUnstaged: true)
+    }
+
+    func testRegistrationAbsenceCannotAuthorizeALoadedHelperOrUnknownSchema() throws {
+        let owner = InstallOwner(pid: 129, uid: 501, processStartSeconds: 20, processStartMicroseconds: 1,
+                                 bootID: "DBA9212E-3B85-42DC-B218-748C13507752")
+        let proof = UninstallRegistrationAbsence(services: [.powerHelper])
+        let loaded = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900,
+            helperUnloaded: false, registrationAbsence: proof)
+        XCTAssertThrowsError(try loaded.validate(teamID: record.teamID, version: record.version, now: 901))
+
+        let unloaded = UninstallServiceAuthorization(payload: record, owner: owner, issuedAt: 900,
+            helperUnloaded: true, registrationAbsence: proof)
+        let encoded = try JSONEncoder().encode(unloaded)
+        let saved = try JSONDecoder().decode(UninstallServiceAuthorization.self, from: encoded)
+        XCTAssertEqual(saved, unloaded)
+        try saved.validate(teamID: record.teamID, version: record.version, now: 901)
+        var data = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        data["registrationAbsence"] = ["schemaVersion": 2, "services": [UninstallServiceKind.powerHelper.rawValue]]
+        let unknown = try JSONDecoder().decode(UninstallServiceAuthorization.self,
+            from: JSONSerialization.data(withJSONObject: data))
+        XCTAssertThrowsError(try unknown.validate(teamID: record.teamID, version: record.version, now: 901))
     }
 
     func testHelperAbsenceRequiresAnAuthoritativeSystemDomainResult() throws {

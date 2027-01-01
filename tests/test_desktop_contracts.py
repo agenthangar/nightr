@@ -28,6 +28,8 @@ def test_pr_nightly_and_release_require_the_same_desktop_checks():
         if job is ci["jobs"]["desktop-contracts"]:
             for source in ("nightr_packaging", "upgrade_acceptance", "release_candidate", "upgrade_candidate_fetch"):
                 assert f"tests/test_{source}.py" in check["run"]
+        else:
+            assert "swift test --skip '(^|[./])PresentationTests([./]|$)'" in check["run"]
     preview = ci["jobs"]["preview"]
     assert "if" not in preview and not preview.get("continue-on-error")
     assert any("node design-preview/check-browser.cjs" in step.get("run", "") and

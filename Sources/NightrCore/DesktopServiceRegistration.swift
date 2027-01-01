@@ -576,6 +576,7 @@ public enum DesktopServiceRemovalInvocation: Equatable, Sendable {
         helper: Service,
         login: [Service],
         authorizeChanges: () throws -> Void,
+        inventoryConfirmsAbsence: (Service) -> Bool = { _ in false },
         unregister: (Service) async throws -> Void = { try $0.unregister() },
         observePower: (DesktopServiceStatus) async throws -> (active: Bool, restorationBlocked: Bool)
     ) async throws {
@@ -595,12 +596,12 @@ public enum DesktopServiceRemovalInvocation: Equatable, Sendable {
         // ServiceManagement. Revalidate before each asynchronous operation.
         for service in login {
             try authorize()
-            try await removeRegistration(service, unregister: unregister)
+            try await removeRegistration(service, inventoryConfirmsAbsence: inventoryConfirmsAbsence, unregister: unregister)
         }
         try authorize()
         // An unloaded job proves inactivity, not the absence of a registration
-        // waiting for approval. Resolve a failed lookup with unregister too.
-        try await removeRegistration(helper, unregister: unregister)
+        // waiting for approval. The service needs its own registration evidence.
+        try await removeRegistration(helper, inventoryConfirmsAbsence: inventoryConfirmsAbsence, unregister: unregister)
     }
 
     private static func knownStatus(_ service: any DesktopServiceRegistration) throws -> DesktopServiceStatus {
@@ -614,18 +615,19 @@ public enum DesktopServiceRemovalInvocation: Equatable, Sendable {
     }
 
     private static func removeRegistration<Service: DesktopServiceRegistration>(
-        _ service: Service, unregister: (Service) async throws -> Void
+        _ service: Service, inventoryConfirmsAbsence: (Service) -> Bool,
+        unregister: (Service) async throws -> Void
     ) async throws {
-        guard try knownStatus(service) != .notRegistered else { return }
+        let initialStatus = try knownStatus(service)
+        if initialStatus == .notRegistered || (initialStatus == .notFound && inventoryConfirmsAbsence(service)) { return }
         do { try await unregister(service) }
         catch {
             guard service.isJobNotFound(error) else {
                 throw DesktopRegistrationReceipt.failure(service, operation: "disable", detail: error.localizedDescription)
             }
         }
-        // Only a successful unregister or the documented already-unregistered
-        // result can resolve .notFound for a login item or helper. A fresh
-        // lookup is required even when unregister reported job-not-found.
+        // An attempted unregister needs success or the documented already-
+        // unregistered result, followed by a fresh lookup.
         let status = try knownStatus(service)
         guard status == .notRegistered || status == .notFound else {
             throw DesktopRegistrationReceipt.failure(service, operation: "disable", detail: "macOS did not confirm removal.")
