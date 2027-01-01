@@ -10,9 +10,14 @@ jobs:
     if: github.repository == 'agenthangar/nightr'
     runs-on: macos-15
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        bundle-index: [as-installed, refresh-launch-services]
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       NIGHTR_TEAM_ID: ${{ vars.NIGHTR_TEAM_ID }}
+      BUNDLE_INDEX: ${{ matrix.bundle-index }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,6 +50,17 @@ jobs:
           PY
       - name: Observe the signed removal coordinator's native error
         run: |
+          if test "$BUNDLE_INDEX" = refresh-launch-services; then
+            cat > "$RUNNER_TEMP/nightr-index.swift" <<'SWIFT'
+          import CoreServices
+          import Foundation
+          let app = URL(fileURLWithPath: "/Applications/Nightr.app", isDirectory: true)
+          let result = LSRegisterURL(app as CFURL, true)
+          print("Launch Services app metadata refresh returned \(result).")
+          exit(result == noErr ? 0 : 1)
+          SWIFT
+            xcrun swiftc "$RUNNER_TEMP/nightr-index.swift" -o "$RUNNER_TEMP/nightr-index"
+          fi
           python3 - <<'PY'
           import os, sys
           from pathlib import Path
@@ -55,6 +71,16 @@ jobs:
 
           check_installer.require_disposable(True)
           execve = os.execve
+          remove = check_installer.run_signed_uninstall
+
+          def observe_removal(version, env):
+              if os.environ["BUNDLE_INDEX"] == "refresh-launch-services":
+                  # Index the already verified app for the runner account only.
+                  # This is Launch Services metadata, not a login registration.
+                  check_installer.run([Path(os.environ["RUNNER_TEMP"]) / "nightr-index"], timeout=30, env=env)
+                  check_installer.require_quiet()
+              return remove(version, env)
+
           # Use the same installed interpreter and sealed coordinator. Add only
           # a stderr observer. All consent, Stop, authorization, signing and
           # service-exclusion checks still run; leave the installed bytes intact.
@@ -92,17 +118,36 @@ jobs:
               runtime = check_installer.installer.APP / "Contents/Resources/runtime/bin/python3"
               execve(runtime, [str(runtime), "-I", "-c", observer], env)
 
-          with patch.object(check_installer.os, "execve", observe_child):
+          with patch.object(check_installer.os, "execve", observe_child), \
+                  patch.object(check_installer, "run_signed_uninstall", observe_removal):
               raise SystemExit(check_installer.main([
                   "--disposable-github-runner", "--dmg", str(Path(os.environ["RUNNER_TEMP"]) / "Nightr-0.1.6-universal.dmg"),
                   "--team-id", os.environ["NIGHTR_TEAM_ID"], "--version", "0.1.6",
                   "--report", "diagnostic/installer-acceptance.json"]))
           PY
+      - name: Read Nightr-related service-management diagnostics
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import subprocess
+
+          predicate = (
+              '(process == "smd" OR process == "backgroundtaskmanagementd" OR process == "lsd"'
+              ' OR subsystem BEGINSWITH "com.apple.xpc.smd" OR process == "NightrApp")'
+              ' AND (eventMessage CONTAINS[c] "nightr" OR eventMessage CONTAINS[c] "unregister")'
+          )
+          result = subprocess.run(["/usr/bin/log", "show", "--last", "10m",
+              "--info", "--debug", "--style", "compact", "--predicate", predicate],
+              capture_output=True, text=True, check=False, timeout=60)
+          print(result.stdout[-24000:])
+          if result.returncode:
+              print(result.stderr[-2000:])
+          PY
       - name: Retain the diagnostic receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightr-66-signed-uninstall-diagnostic
+          name: nightr-66-signed-uninstall-${{ matrix.bundle-index }}
           path: diagnostic/installer-acceptance.json
           if-no-files-found: warn
           retention-days: 7
