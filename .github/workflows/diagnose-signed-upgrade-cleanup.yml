@@ -1,0 +1,167 @@
+name: Observe signed controller retirement during upgrade (#116)
+on:
+  push:
+    branches: [ci/nightr-66-inventory-compatibility]
+    paths: [.github/workflows/diagnose-signed-upgrade-cleanup.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'agenthangar/nightr'
+    strategy:
+      fail-fast: false
+      matrix:
+        cleanup: [original, package-gated]
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      NIGHTR_TEAM_ID: ${{ vars.NIGHTR_TEAM_ID }}
+      CANDIDATE_SOURCE: 1aef3365bb03b27f25015a7ad0b110a1a5d0328e
+      CLEANUP_MODE: ${{ matrix.cleanup }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify the original signed packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/sw_vers
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import fetch_upgrade_candidates as acquire
+
+          acquire.check_upgrade.require_runner(True)
+          sha = os.environ["CANDIDATE_SOURCE"]
+          team = os.environ["NIGHTR_TEAM_ID"]
+          assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == sha
+          workflow = acquire.api("actions/workflows/release.yml")
+          reports = {}
+          for name, run, version, artifact, dmg in [
+              ("baseline", "53145336865", "0.0.0", 18405615684, "6acc4810e62024f138a4e97620970f3d9c6a143c0a31e98b5dd9bcdfaedae07e"),
+              ("final", "53145331523", "0.1.6", 18404049745, "58025b0b5626d7841e5d588c53023915e93dce1ee85fbde69d2f7d02f13e3891"),
+          ]:
+              assert acquire.validate_run(acquire.api(f"actions/runs/{run}"), workflow, run) == sha
+              accepted = acquire.fetch_one(run, version, sha, team, Path("candidates") / name)
+              assert accepted["artifactID"] == artifact and accepted["dmgSHA256"] == dmg
+              reports[name] = accepted
+          Path("dist").mkdir()
+          Path("dist/diagnostic-provenance.json").write_text(json.dumps({
+              "source": sha, "workflow": os.environ["GITHUB_SHA"], "mode": os.environ["CLEANUP_MODE"], **reports
+          }, indent=2) + "\n")
+          PY
+      - name: Compare original cleanup to the package lock ordering
+        run: |
+          python3 - <<'PY'
+          import hashlib, textwrap
+          from pathlib import Path
+
+          path = Path("scripts/check_upgrade.py")
+          source = path.read_text()
+          print("Original acceptance script SHA-256:", hashlib.sha256(path.read_bytes()).hexdigest())
+
+          def replace(old, new):
+              global source
+              assert source.count(old) == 1, old
+              source = source.replace(old, new)
+
+          replace(
+              "    with checks.installer.GLOBAL_LOCK.open('rb') as gate:\n"
+              "        fcntl.lockf(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+              "        observe_handoff(module, observer, report)",
+              "    access = 'r+b' if os.environ['CLEANUP_MODE'] == 'package-gated' else 'rb'\n"
+              "    with checks.installer.GLOBAL_LOCK.open(access) as gate:\n"
+              "        fcntl.lockf(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+              "        observe_handoff(module, observer, report, gate)"
+          )
+          replace("def observe_handoff(module, observer, report):", "def observe_handoff(module, observer, report, gate):")
+          # Preserve the installed commands and report any earlier failure before
+          # cleanup can replace it with another exception.
+          start = source.index("        if check_owner(runtime, stop_id=stop_id) != second")
+          end = source.index("    state = json.loads((runtime / 'state.json').read_text())", start)
+          expected = [
+              "if check_owner(runtime, stop_id=stop_id) != second or running_apps() != apps:",
+              "raise RuntimeError('Desktop launch changed controller ownership or Stop')",
+              "finally:", "module.coordinate('prepare-update')",
+              "# This internal command requires clean Off and only closes the app.",
+              "module.coordinate('close-for-removal')", "wait_for_apps(0)", "checks.require_quiet()",
+              "module.coordinate('check-update-recovery')",
+          ]
+          assert [line.strip() for line in source[start:end].splitlines()] == expected
+          replacement = textwrap.indent("""\
+              if check_owner(runtime, stop_id=stop_id) != second or running_apps() != apps:
+                  raise RuntimeError('Desktop launch changed controller ownership or Stop')
+              print('Diagnostic: visible signed app and original stopped socket owner confirmed.', flush=True)
+          except Exception as error:
+              print(f'Diagnostic: failure before cleanup: {type(error).__name__}: {error}', flush=True)
+              raise
+          finally:
+              try:
+                  if os.environ['CLEANUP_MODE'] == 'package-gated':
+                      deadline = time.monotonic() + 10
+                      while True:
+                          try:
+                              fcntl.lockf(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                              break
+                          except BlockingIOError:
+                              if time.monotonic() >= deadline:
+                                  raise
+                              time.sleep(0.05)
+                      module.coordinate('prepare-update')
+                      with module.global_installation_lock(required=True, path=module.CONTROLLER_LOCK, identify=True):
+                          module.coordinate('close-for-removal')
+                          wait_for_apps(0)
+                          checks.require_quiet()
+                          module.coordinate('check-update-recovery')
+                  else:
+                      module.coordinate('prepare-update')
+                      module.coordinate('close-for-removal')
+                      wait_for_apps(0)
+                      checks.require_quiet()
+                      module.coordinate('check-update-recovery')
+              except Exception as error:
+                  print(f'Diagnostic: cleanup failed: {type(error).__name__}: {error}', flush=True)
+                  app_pids = sorted(running_apps())
+                  socket_owner = None
+                  try:
+                      with socket.socket(socket.AF_UNIX) as peer:
+                          peer.settimeout(1)
+                          peer.connect(str(runtime / 'controller.sock'))
+                          socket_owner = peer.getsockopt(0, 2)
+                  except OSError:
+                      pass
+                  print(f'Diagnostic: Nightr PIDs {app_pids}; socket owner {socket_owner}', flush=True)
+                  for pid in app_pids:
+                      child = subprocess.run(['/bin/ps', '-ww', '-p', str(pid), '-o', 'args='],
+                                             capture_output=True, text=True, timeout=5)
+                      args = child.stdout.strip()
+                      if args.startswith(str(checks.installer.APP / 'Contents/MacOS/NightrApp')):
+                          print(f'Diagnostic: signed app PID {pid} controller-only {"--controller-only" in args}', flush=True)
+                  raise
+          """, "    ")
+          source = source[:start] + replacement + source[end:]
+          compile(source, str(path), "exec")
+          path.write_text(source)
+          print("Diagnostic acceptance script SHA-256:", hashlib.sha256(path.read_bytes()).hexdigest())
+          PY
+          python3 scripts/check_upgrade.py --disposable-github-runner --team-id "$NIGHTR_TEAM_ID" \
+            --baseline-version 0.0.0 --final-version 0.1.6 \
+            --baseline-manifest candidates/baseline/nightr-release.json \
+            --baseline-dmg candidates/baseline/Nightr-0.0.0-universal.dmg \
+            --final-manifest candidates/final/nightr-release.json \
+            --final-dmg candidates/final/Nightr-0.1.6-universal.dmg \
+            --report dist/diagnostic-upgrade.json --desktop --verify-handoff
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signed-cleanup-${{ matrix.cleanup }}-${{ github.run_id }}
+          path: dist/*.json
+          if-no-files-found: warn
+          retention-days: 14
