@@ -848,11 +848,17 @@ final class BackgroundItemInventoryTests: XCTestCase {
 
     func testMissingInvalidAndDuplicateScopesWithholdAllProofs() {
         let base = inventory()
-        for (name, text) in [
-            ("missing composite", section(0, [Record()]) + section(501, [Record()])),
-            ("missing root", section(-2, [Record()]) + section(501, [Record()])),
-            ("missing owner", section(-2, [Record()]) + section(0, [Record()]) + section(502, [Record()])),
-            ("duplicate UID", base + section(501, [Record()])),
+        let composite = section(-2, [Record()])
+        let root = section(0, [Record()])
+        let owner = section(501, [Record()])
+        let foreign = section(502, [Record()])
+        let emptyForeign = section(502, [])
+        let sharedFileList = section(502, [], shared: true)
+        let cases: [(String, String)] = [
+            ("missing composite", root + owner),
+            ("missing root", composite + owner),
+            ("missing owner", composite + root + foreign),
+            ("duplicate UID", base + owner),
             ("duplicate owner UUID", base + section(502, [Record()], uuid: scopeUUID(501).lowercased())),
             ("invalid UUID", base + section(502, [Record()], uuid: "not-a-uuid")),
             ("empty UID", base.replacingOccurrences(of: "UID 501 : ", with: "UID : ")),
@@ -864,15 +870,16 @@ final class BackgroundItemInventoryTests: XCTestCase {
                                                               with: " ServiceManagement migrated: true\n ServiceManagement migrated: false")),
             ("incomplete metadata", base + section(502, [], migrated: nil, registered: false)),
             ("incomplete shared file list metadata", base + section(502, [], migrated: nil, shared: true, registered: nil)),
-            ("malformed shared file list metadata", base + section(502, [], shared: true)
+            ("malformed shared file list metadata", base + sharedFileList
                 .replacingOccurrences(of: "SharedFileList migrated: true", with: "SharedFileList migrated:")),
-            ("out-of-order shared file list metadata", base + section(502, [], shared: true)
+            ("out-of-order shared file list metadata", base + sharedFileList
                 .replacingOccurrences(of: " SharedFileList migrated: true\n LaunchServices registered: false",
                                       with: " LaunchServices registered: false\n SharedFileList migrated: true")),
             ("unrecognized payload summary", base + "Loaded servicemanagement payload UUIDs:\n"),
-            ("scope missing Items", base + section(502, []).replacingOccurrences(of: " Items:\n", with: "")),
-            ("incomplete empty Items section", base + String(section(502, []).dropLast()))
-        ] {
+            ("scope missing Items", base + emptyForeign.replacingOccurrences(of: " Items:\n", with: "")),
+            ("incomplete empty Items section", base + String(emptyForeign.dropLast()))
+        ]
+        for (name, text) in cases {
             XCTAssertThrowsError(try absent(text), name)
         }
         XCTAssertThrowsError(try inspect(base, ownerUID: 0))
