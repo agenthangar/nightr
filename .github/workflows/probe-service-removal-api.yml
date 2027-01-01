@@ -1,0 +1,79 @@
+name: Probe the macOS login-item removal API (#66)
+on:
+  push:
+    branches: [ci/nightr-66-sm-probe]
+    paths: [.github/workflows/probe-service-removal-api.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'agenthangar/nightr'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Compare public unregister APIs on two never-registered test bundles
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(id -u)" -ne 0
+          cat > "$RUNNER_TEMP/observe-sm.swift" <<'SWIFT'
+          import Foundation
+          import ServiceManagement
+
+          let identifier = Bundle.main.bundleIdentifier ?? ""
+          guard identifier.hasPrefix("ai.nightr.diagnostic.fresh.") else { exit(2) }
+          let service = SMAppService.mainApp
+          let before = service.status
+          let isAsync = CommandLine.arguments.dropFirst() == ["callback"]
+          print("mode=\(isAsync ? "callback" : "sync") initial=\(before) (\(before.rawValue))")
+          guard before == .notFound || before == .notRegistered else { exit(3) }
+          if #available(macOS 15, *) { print("The app service error domain is \(SMAppServiceErrorDomain)") }
+          print("The documented job-not-found code is \(kSMErrorJobNotFound)")
+
+          func finish(_ error: Error?) -> Never {
+              if let failure = error as NSError? {
+                  print("unregister error domain=\(failure.domain) code=\(failure.code) detail=\(failure.localizedDescription)")
+                  if let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError {
+                      print("underlying domain=\(underlying.domain) code=\(underlying.code)")
+                  }
+              } else {
+                  print("Unregister reported success")
+              }
+              let after = service.status
+              print("final=\(after) (\(after.rawValue))")
+              exit(0)
+          }
+
+          if isAsync {
+              service.unregister { error in finish(error) }
+              RunLoop.main.run()
+              exit(4)
+          }
+          do { try service.unregister() }
+          catch { finish(error) }
+          finish(nil)
+          SWIFT
+          xcrun swiftc -target "$(uname -m)-apple-macos13.0" "$RUNNER_TEMP/observe-sm.swift" -o "$RUNNER_TEMP/observe-sm"
+          python3 - <<'PY'
+          import os, plistlib, shutil, subprocess, uuid
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          for mode in ("callback", "sync"):
+              app = root / f"FreshLoginProbe-{mode}.app"
+              contents = app / "Contents"
+              executable = contents / "MacOS/observe-sm"
+              executable.parent.mkdir(parents=True)
+              shutil.copy2(root / "observe-sm", executable)
+              identity = f"ai.nightr.diagnostic.fresh.{uuid.uuid4().hex}"
+              (contents / "Info.plist").write_bytes(plistlib.dumps({
+                  "CFBundleIdentifier": identity, "CFBundleExecutable": executable.name,
+                  "CFBundleVersion": "1", "CFBundlePackageType": "APPL", "LSUIElement": True,
+              }))
+              subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True, timeout=30)
+              subprocess.run([executable, mode], check=True, timeout=30)
+          PY
