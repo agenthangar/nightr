@@ -1,4 +1,4 @@
-name: Observe background activity after a signed controller runs (#66)
+name: Verify signed uninstall after controller and desktop use (#66)
 on:
   push:
     branches: [ci/nightr-66-inventory-compatibility]
@@ -18,21 +18,28 @@ jobs:
     env:
       NIGHTR_TEAM_ID: ${{ vars.NIGHTR_TEAM_ID }}
       DIAGNOSTIC_RUNNER: ${{ matrix.os }}
+      CANDIDATE_SOURCE: 1aef3365bb03b27f25015a7ad0b110a1a5d0328e
+      CANDIDATE_RUN: '53145331523'
+      CANDIDATE_ARTIFACT: '18404049745'
+      CANDIDATE_ZIP_SHA256: 029e5ac9bcd22c6cd88ce520da10e00a76430a83f7cd3adbc6bf353080af5e97
+      CANDIDATE_DMG_SHA256: 58025b0b5626d7841e5d588c53023915e93dce1ee85fbde69d2f7d02f13e3891
+      CANDIDATE_MANIFEST_SHA256: 7dacb7311fb2d4609b405e0b526f25738b056fd2c5250d6c6501a05831c9f269
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.CANDIDATE_SOURCE }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Observe a signed Off controller before and after sustained activity
+      - name: Observe sustained controller use and run ordinary signed uninstall
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           /usr/bin/sw_vers
           python3 - <<'PY'
           from collections import Counter
-          import hashlib, importlib.util, os, re, subprocess, sys, tempfile, time, zipfile
+          import hashlib, importlib.util, json, os, re, subprocess, sys, tempfile, time, uuid, zipfile
           from pathlib import Path
           from types import SimpleNamespace
           from unittest.mock import patch
@@ -40,11 +47,15 @@ jobs:
           sys.path.insert(0, str(Path("scripts").resolve()))
           import check_installer as checks
           import check_upgrade as upgrade
+          from fetch_upgrade_candidates import candidate_report
 
           upgrade.require_runner(True)
           checks.require_fresh()
-          version = subprocess.check_output(["/usr/bin/sw_vers", "-productVersion"], text=True).strip()
-          assert version.split(".")[0] == {"macos-26": "26", "xcode-27": "27"}[os.environ["DIAGNOSTIC_RUNNER"]]
+          os_version = subprocess.check_output(["/usr/bin/sw_vers", "-productVersion"], text=True).strip()
+          assert os_version.split(".")[0] == {"macos-26": "26", "xcode-27": "27"}[os.environ["DIAGNOSTIC_RUNNER"]]
+          sha, run, artifact_id = (os.environ[key] for key in ("CANDIDATE_SOURCE", "CANDIDATE_RUN", "CANDIDATE_ARTIFACT"))
+          assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == sha
+          version = "0.1.6"
 
           def observe(stage):
               result = subprocess.run(
@@ -74,24 +85,27 @@ jobs:
           root = Path(os.environ["RUNNER_TEMP"])
           archive = root / "diagnostic-candidate.zip"
           with archive.open("wb") as stream:
-              subprocess.run(["gh", "api", "repos/agenthangar/nightr/actions/artifacts/18388543170/zip"],
+              subprocess.run(["gh", "api", f"repos/agenthangar/nightr/actions/artifacts/{artifact_id}/zip"],
                              stdout=stream, check=True, timeout=300)
           with archive.open("rb") as stream:
-              assert hashlib.file_digest(stream, "sha256").hexdigest() == "18fb81cd421573e2429db047893fcdb665aea561e1865cff7437317216754ec1"
+              assert hashlib.file_digest(stream, "sha256").hexdigest() == os.environ["CANDIDATE_ZIP_SHA256"]
           with zipfile.ZipFile(archive) as artifact:
-              artifact.extract("nightr-release.json", root)
-              image = Path(artifact.extract("Nightr-0.1.6-universal.dmg", root))
-          manifest = upgrade.load_candidate(root / "nightr-release.json", image, "0.1.6")
+              manifest_path = Path(artifact.extract("nightr-release.json", root))
+              image = Path(artifact.extract(f"Nightr-{version}-universal.dmg", root))
+              installer_receipt = Path(artifact.extract("installer-acceptance.json", root))
+          candidate_report(installer_receipt, version, sha, run)
+          manifest = upgrade.load_candidate(manifest_path, image, version)
           team = os.environ["NIGHTR_TEAM_ID"]
-          assert manifest["teamID"] == team
+          assert manifest["teamID"] == team and manifest["asset"]["sha256"] == os.environ["CANDIDATE_DMG_SHA256"]
+          assert hashlib.sha256(manifest_path.read_bytes()).hexdigest() == os.environ["CANDIDATE_MANIFEST_SHA256"]
           checks.run([sys.executable, checks.ROOT / "scripts/verify_release.py", "--current-candidate",
-                      "--dmg", image, "--team-id", team, "--version", "0.1.6"], timeout=420)
+                      "--dmg", image, "--team-id", team, "--version", version], timeout=420)
           with tempfile.TemporaryDirectory(prefix="nightr-inventory-probe-") as temp:
               with checks.installer.mounted_dmg(image, Path(temp)) as mount:
                   package = mount / "Nightr.pkg"
                   checks.installer.verify_package(package, team)
                   checks.run(["/usr/bin/sudo", "-n", "/usr/sbin/installer", "-pkg", package, "-target", "/"], timeout=420)
-          checks.verify_installation(team, "0.1.6")
+          locks = checks.verify_installation(team, version)
           observe("After command-line install")
 
           path = checks.installer.APP / "Contents/Resources/libexec/nightr_install.py"
@@ -125,7 +139,37 @@ jobs:
           report = {}
           with patch.object(upgrade, "check_owner", observe_controller), patch.object(upgrade, "wait_for_apps", observe_app):
               upgrade.verify_handoff(SimpleNamespace(disposable_github_runner=True), module, report)
-          assert observed_headless and report["signedHandoff"]["serviceExclusion"] == "passed"
+          handoff = report["signedHandoff"]
+          assert observed_headless and all(handoff[key] == "passed" for key in
+                                          ("liveStop", "durableStop", "visibleWindow", "serviceExclusion", "cleanup"))
           checks.require_quiet()
           observe("After signed app retirement")
+
+          runtime = module.state_directory() / "runtime"
+          stop = runtime / "stop.json"
+          uuid.UUID(json.loads(stop.read_bytes()))
+          original_link = checks.LINK.lstat()
+          with tempfile.TemporaryDirectory(prefix="nightr-removal-config-") as temporary:
+              config = Path(temporary) / "nosleep/config.json"
+              config.parent.mkdir(mode=0o700)
+              preferences = json.dumps(upgrade.HANDOFF_SETTINGS).encode()
+              config.write_bytes(preferences)
+              env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
+              env["XDG_CONFIG_HOME"] = temporary
+              env.pop("SUDO_ASKPASS", None)
+              checks.run(["/usr/bin/sudo", "-n", "-k", "-v"], timeout=15)
+              checks.run_signed_uninstall(version, env)
+              assert config.read_bytes() == preferences
+          checks.assert_absent(checks.installer.APP)
+          checks.assert_absent(checks.installer.INSTALL_GUARD)
+          checks.require_no_receipts()
+          assert checks.machine_locks() == locks
+          link = checks.removed_link_status(original_link)
+          uuid.UUID(json.loads(stop.read_bytes()))
+          state = json.loads((runtime / "state.json").read_bytes())
+          assert state.get("desiredEnabled") is False and state.get("pause") == "stopped"
+          assert state.get("powerRestorationPending") is False
+          checks.require_quiet()
+          observe("After ordinary signed uninstall")
+          print("Signed uninstall after use passed:", sha, run, artifact_id, os_version, link, flush=True)
           PY
