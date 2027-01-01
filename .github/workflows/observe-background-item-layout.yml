@@ -1,17 +1,23 @@
-name: Observe current macOS background-item layout (#66)
+name: Observe background activity after a signed controller runs (#66)
 on:
   push:
-    branches: [ci/nightr-66-inventory-parser]
+    branches: [ci/nightr-66-inventory-compatibility]
+    paths: [.github/workflows/observe-background-item-layout.yml]
 permissions:
   actions: read
   contents: read
 jobs:
   observe:
     if: github.repository == 'agenthangar/nightr'
-    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 24
     env:
       NIGHTR_TEAM_ID: ${{ vars.NIGHTR_TEAM_ID }}
+      DIAGNOSTIC_RUNNER: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,14 +25,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Read inventory before and after opening the signed app with services excluded
+      - name: Observe a signed Off controller before and after sustained activity
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           /usr/bin/sw_vers
           python3 - <<'PY'
           from collections import Counter
-          import hashlib, importlib.util, json, os, re, subprocess, sys, tempfile, zipfile
+          import hashlib, importlib.util, os, re, subprocess, sys, tempfile, time, zipfile
           from pathlib import Path
           from types import SimpleNamespace
           from unittest.mock import patch
@@ -37,6 +43,8 @@ jobs:
 
           upgrade.require_runner(True)
           checks.require_fresh()
+          version = subprocess.check_output(["/usr/bin/sw_vers", "-productVersion"], text=True).strip()
+          assert version.split(".")[0] == {"macos-26": "26", "xcode-27": "27"}[os.environ["DIAGNOSTIC_RUNNER"]]
 
           def observe(stage):
               result = subprocess.run(
@@ -90,7 +98,23 @@ jobs:
           spec = importlib.util.spec_from_file_location("nightr_signed_installer", path)
           module = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(module)
+          check_owner = upgrade.check_owner
           wait_for_apps = upgrade.wait_for_apps
+          observed_headless = False
+
+          def observe_controller(*args, **kwargs):
+              global observed_headless
+              pid = check_owner(*args, **kwargs)
+              if not observed_headless:
+                  assert not kwargs and upgrade.running_apps() == {pid}
+                  observed_headless = True
+                  observe("During signed headless controller startup with services excluded")
+                  started = time.monotonic()
+                  time.sleep(75)
+                  assert time.monotonic() - started >= 75
+                  assert upgrade.running_apps() == {pid} and check_owner(*args, **kwargs) == pid
+                  observe("After the same signed Off controller ran alone for at least 75 seconds")
+              return pid
 
           def observe_app(count):
               result = wait_for_apps(count)
@@ -99,9 +123,9 @@ jobs:
               return result
 
           report = {}
-          with patch.object(upgrade, "wait_for_apps", observe_app):
+          with patch.object(upgrade, "check_owner", observe_controller), patch.object(upgrade, "wait_for_apps", observe_app):
               upgrade.verify_handoff(SimpleNamespace(disposable_github_runner=True), module, report)
-          assert report["signedHandoff"]["serviceExclusion"] == "passed"
+          assert observed_headless and report["signedHandoff"]["serviceExclusion"] == "passed"
           checks.require_quiet()
           observe("After signed app retirement")
           PY
