@@ -1,0 +1,85 @@
+name: Verify the background-item inventory parser (#66)
+on:
+  push:
+    branches: [ci/nightr-66-inventory-parser]
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.repository == 'agenthangar/nightr'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the proposed parser against complete root observations
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(id -u)" -ne 0
+          cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
+          import Foundation
+
+          guard CommandLine.arguments.count == 2, let uid = UInt32(CommandLine.arguments[1]) else { exit(2) }
+          let input = FileHandle.standardInput.readDataToEndOfFile()
+          do {
+              let absent = try UninstallBackgroundItemInventory.absentServices(in: input, ownerUID: uid)
+              print(absent.map(\.rawValue).sorted().joined(separator: ","))
+          } catch {
+              print("unconfirmed")
+          }
+          SWIFT
+          /usr/bin/shasum -a 256 Sources/NightrInstallProtocol/BackgroundItemInventory.swift
+          xcrun swiftc Sources/NightrInstallProtocol/*.swift "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/check-inventory"
+          python3 - <<'PY'
+          import collections, os, re, subprocess
+          from pathlib import Path
+
+          inventory = subprocess.run(
+              ["/usr/bin/sudo", "-n", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+               "/usr/bin/sfltool", "dumpbtm"],
+              capture_output=True, timeout=5, check=True)
+          assert inventory.stderr == b"" and 0 < len(inventory.stdout) <= 2 * 1024 * 1024
+          uid = str(os.getuid()).encode()
+          expected = {"loginAgent", "menuBarApp", "powerHelper"}
+          executable = Path(os.environ["RUNNER_TEMP"]) / "check-inventory"
+          groups = collections.Counter()
+          scope = None
+          for line in inventory.stdout.splitlines():
+              header = re.fullmatch(rb" Records for UID (-?\d+) : [0-9a-fA-F-]+", line)
+              if header:
+                  scope = header[1].decode()
+                  groups.setdefault(scope, 0)
+              elif scope is not None and re.fullmatch(rb" #\d+:", line):
+                  groups[scope] += 1
+          roles = collections.Counter(re.findall(rb"(?m)^\s+Type: ([a-z ]+ \(0x[0-9a-f]+\))$", inventory.stdout))
+          print("Root inventory item counts:", dict(groups), "role counts:", {k.decode():v for k,v in roles.items()})
+
+          def parse(data):
+              result = subprocess.run([executable, uid.decode()], input=data, capture_output=True, check=True, timeout=10)
+              assert not result.stderr
+              return set(result.stdout.decode().strip().split(","))
+
+          assert parse(inventory.stdout) == expected, "Fresh root inventory was not accepted"
+          print("Complete root inventory confirms absence of all three Nightr registrations.")
+          missing_owner = re.sub(rb"(Records for UID\s+)" + uid + rb"(\s+:)", rb"\g<1>3000\g<2>", inventory.stdout, count=1)
+          assert missing_owner != inventory.stdout and parse(missing_owner) == {"unconfirmed"}
+          generations = list(re.finditer(rb"(?m)^[ \t]+Generation:[^\n]+$", inventory.stdout))
+          assert generations and parse(inventory.stdout[:generations[-1].start()]) == {"unconfirmed"}
+          print("Missing user scope and truncated inventory refuse proof.")
+          for kind, identifier in {
+              "loginAgent": b"8.ai.nightr.agent",
+              "menuBarApp": b"2.ai.nightr.app",
+              "powerHelper": b"16.ai.nightr.powerhelper",
+          }.items():
+              with_record, edits = re.subn(rb"(?m)^([ \t]+Identifier:[ \t]+)[^\n]+$",
+                  rb"\g<1>" + identifier, inventory.stdout, count=1)
+              assert edits == 1
+              assert kind not in parse(with_record), "Synthetic registration in real inventory shape was missed"
+          print("All three synthetic Nightr registrations veto their absence proofs.")
+          PY
