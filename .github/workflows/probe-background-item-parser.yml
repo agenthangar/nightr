@@ -88,11 +88,16 @@ jobs:
                         "========================", "", " Items:", "", " #1:"]
 
           def injected(kind="app (0x2)", ident="2.ai.nightr.app", url="file:///Applications/Nightr.app/",
-                       disposition="[enabled, disallowed, not notified] (0x1)", name="Synthetic Nightr", embedded=None):
+                       disposition="[enabled, disallowed, not notified] (0x1)", name="Synthetic Nightr",
+                       embedded=None, legacy=False):
               fields = {"UUID": "1F2E3D4C-0000-0000-0000-000000000001", "Name": name,
                         "Developer Name": "Synthetic Developer", "Type": kind, "Flags": "[  ] (0)",
                         "Disposition": disposition, "Identifier": ident, "URL": url, "Generation": "0"}
-              rows = other_user + [f"{field:>21}: {value}" for field, value in fields.items()]
+              header = other_user
+              if legacy:
+                  header = other_user[:4] + [" ServiceManagement migrated: true", " SharedFileList migrated: true", ""] + other_user[4:]
+                  del fields["Flags"]
+              rows = header + [f"{field:>21}: {value}" for field, value in fields.items()]
               if embedded is not None:
                   rows.extend(["  Embedded Item Identifiers:", f"    #1: {embedded}"])
               return ("\n".join(rows) + "\n\n").encode() + inventory.stdout
@@ -113,4 +118,13 @@ jobs:
           assert parse(injected("developer (0x20)", "Synthetic Developer", "(null)", disposition=disabled,
                                 name="\u200eSynthetic", embedded="homebrew.mxcl.postgresql@16")) == (expected, set(), set())
           print("A versioned Homebrew label and Unicode display name preserve unrelated absence proofs.")
+          legacy_id = 'identifier "com.example.old-app" and certificate root = H"' + ('abcd' * 10) + '"'
+          assert parse(injected(ident=legacy_id, url="file:///Applications/Synthetic.app/",
+                                disposition="[disabled, allowed, visible, not notified] (2)",
+                                legacy=True)) == (expected, set(), set())
+          future_type = "user xpcservice (0x4000)"
+          assert parse(injected(future_type, "com.example.synthetic-extension", "(null)")) == (expected, set(), set())
+          related_unknown = parse(injected(future_type, "ai.nightr.app"))
+          assert related_unknown is None or ("menuBarApp" not in related_unknown[0] and "menuBarApp" in related_unknown[1])
+          print("Legacy metadata and unrelated new roles preserve proof; a related unknown role does not.")
           PY

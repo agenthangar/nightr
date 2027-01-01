@@ -43,14 +43,14 @@ public struct UninstallBackgroundItemInventory {
             var scope = BackgroundItemEvidence()
             while !inventory.isAtScopeEnd {
                 try inventory.expect(" #\(recordUUIDs.count + 1):")
-                let record = try inventory.readRecord()
+                let record = try inventory.readRecord(systemScope: uid <= 0)
                 guard recordUUIDs.insert(record.uuid).inserted else { throw InstallGuardError.systemFailure }
                 scope.formUnion(record.evidence)
             }
-            let services = scope.possibleServices
+            let (services, registrations) = scope.projections
             absent.subtract(services)
             if uid > 0, uid != owner { otherUsers.formUnion(services) }
-            registered.formUnion(scope.registered)
+            registered.formUnion(registrations)
         }
         guard scopes.isSuperset(of: [-2, 0, owner]) else { throw InstallGuardError.systemFailure }
         return Self(absentServices: absent, otherUserServices: otherUsers, registeredServices: registered)
@@ -62,17 +62,28 @@ private struct BackgroundItemEvidence {
     var registered: Set<UninstallServiceKind> = []
     var declarations: Set<ChildLink> = []
     var tombstones: Set<ChildLink> = []
+    var pendingSystemApps: Set<ChildLink> = []
+    var possibleHelpers: Set<ChildLink> = []
 
     // Reconcile declarations only within this UID. A tombstone never
     // cancels an enabled, pending, or otherwise inconclusive record.
-    var possibleServices: Set<UninstallServiceKind> {
+    var projections: (possible: Set<UninstallServiceKind>, registered: Set<UninstallServiceKind>) {
         let byIdentity = Dictionary(grouping: tombstones, by: \.identity)
         var possible = conflicts
         for declaration in declarations {
             let resolved = byIdentity[declaration.identity]?.contains { declaration.isCompatible(with: $0) } == true
             if !resolved { possible.insert(declaration.identity.service) }
         }
-        return possible
+        var registrations = registered
+        let helpersByParent = Dictionary(grouping: possibleHelpers, by: \.identity)
+        for app in pendingSystemApps {
+            let hasHelper = helpersByParent[app.identity]?.contains { app.isCompatible(with: $0) } == true
+            if !hasHelper {
+                possible.insert(.menuBarApp)
+                registrations.insert(.menuBarApp)
+            }
+        }
+        return (possible, registrations)
     }
 
     mutating func formUnion(_ record: Self) {
@@ -80,6 +91,8 @@ private struct BackgroundItemEvidence {
         registered.formUnion(record.registered)
         declarations.formUnion(record.declarations)
         tombstones.formUnion(record.tombstones)
+        pendingSystemApps.formUnion(record.pendingSystemApps)
+        possibleHelpers.formUnion(record.possibleHelpers)
     }
 
     struct ChildLink: Hashable {
@@ -98,9 +111,9 @@ private struct BackgroundItemEvidence {
             self.team = team
         }
 
-        func isCompatible(with tombstone: Self) -> Bool {
-            (tombstone.parentRole == nil || tombstone.parentRole == parentRole) &&
-                (team == nil || tombstone.team == nil || team == tombstone.team)
+        func isCompatible(with child: Self) -> Bool {
+            (child.parentRole == nil || child.parentRole == parentRole) &&
+                (team == nil || child.team == nil || team == child.team)
         }
     }
 }
@@ -149,8 +162,11 @@ private struct BackgroundItemDump {
         let uuid = try Self.uuid(scope[delimiter.upperBound...])
         try readDivider()
         let hasMigrationStatus = try readOptionalBoolean(" ServiceManagement migrated:")
+        let hasSharedFileListStatus = try readOptionalBoolean(" SharedFileList migrated:")
         let hasLaunchServicesStatus = try readOptionalBoolean(" LaunchServices registered:")
-        guard hasMigrationStatus || !hasLaunchServicesStatus else { throw InstallGuardError.systemFailure }
+        guard hasMigrationStatus || (!hasSharedFileListStatus && !hasLaunchServicesStatus) else {
+            throw InstallGuardError.systemFailure
+        }
         let followedByBlank = rows.dropFirst().first?.isEmpty == true
         try expect(" Items:")
         // Apple prints a blank row for an explicitly empty Items section.
@@ -171,7 +187,7 @@ private struct BackgroundItemDump {
         guard !payloads.isEmpty else { throw InstallGuardError.systemFailure }
     }
 
-    mutating func readRecord() throws -> (uuid: UUID, evidence: BackgroundItemEvidence) {
+    mutating func readRecord(systemScope: Bool) throws -> (uuid: UUID, evidence: BackgroundItemEvidence) {
         var fields: [Field: String] = [:]
         var embedded: [String]?
         while !isAtScopeEnd, let next = rows.first, !next.hasPrefix(" #") {
@@ -201,11 +217,11 @@ private struct BackgroundItemDump {
             throw InstallGuardError.systemFailure
         }
         if let flags = fields[.flags] { _ = try Self.list(Self.taggedValue(flags).label) }
-        let role = try Role(type)
+        let role = try Role.read(type)
         let state = try Self.dispositionState(disposition)
         return (try Self.uuid(uuid[...]),
                 try Self.evidence(for: fields, identifier: ItemIdentifier(identifier), embedded: embedded ?? [],
-                                  role: role, state: state))
+                                  role: role, state: state, systemScope: systemScope))
     }
 
     mutating func expect(_ expected: String) throws {
@@ -282,7 +298,9 @@ private struct BackgroundItemDump {
     }
 
     private enum DispositionState {
-        case disabled, registered, uncertain
+        case disabled, enabled, disabledPending, pending, uncertain
+
+        var isPositive: Bool { self == .enabled || self == .disabledPending || self == .pending }
     }
 
     private static func dispositionState(_ value: String) throws -> DispositionState {
@@ -293,15 +311,21 @@ private struct BackgroundItemDump {
         guard !words.isEmpty else { throw InstallGuardError.systemFailure }
 
         let enabled: UInt64 = 0x1, allowed: UInt64 = 0x2, notified: UInt64 = 0x8, approval: UInt64 = 0x10
-        let statusWord = bits & enabled == 0 ? "disabled" : "enabled"
-        let expected: Set<String> = [statusWord, "visible", bits & allowed == 0 ? "disallowed" : "allowed",
-                                     bits & notified == 0 ? "not notified" : "notified"]
         let actual = Set(words)
-        guard bits & ~(enabled | allowed | notified | approval) == 0,
-              actual.contains(statusWord), actual.count == words.count, actual.isSubset(of: expected) else {
-            return .uncertain
+        let isEnabled = bits & enabled != 0
+        if isEnabled, actual.contains("enabled"), !actual.contains("disabled") { return .enabled }
+
+        let approvalReported = pending || bits & approval != 0
+        let expected: Set<String> = ["disabled", "visible", bits & allowed == 0 ? "disallowed" : "allowed",
+                                     bits & notified == 0 ? "not notified" : "notified"]
+        if !isEnabled, bits & ~(allowed | notified | approval) == 0,
+           actual.contains("disabled"), actual.count == words.count, actual.isSubset(of: expected) {
+            return approvalReported ? .disabledPending : .disabled
         }
-        return pending || bits & (enabled | approval) != 0 ? .registered : .disabled
+        // Ancillary flags don't cancel an affirmative approval marker, but
+        // such a record cannot supply disabled or pending-container evidence.
+        if approvalReported, !actual.contains(isEnabled ? "disabled" : "enabled") { return .pending }
+        return .uncertain
     }
 
     private static func list(_ value: Substring) throws -> [String] {
@@ -358,7 +382,7 @@ private struct BackgroundItemDump {
         case parentIdentifier = "Parent Identifier"
     }
 
-    private enum Role: UInt16 {
+    private enum Role: UInt16, CaseIterable {
         case userItem = 1, app = 2, loginItem = 4, agent = 8, daemon = 16, developer = 32
         case spotlight = 64, dockTile = 128, quickLook = 2048, systemExtension = 4096, backgroundTasks = 8192
 
@@ -370,15 +394,28 @@ private struct BackgroundItemDump {
             self.init(rawValue: base)
         }
 
-        init(_ description: String) throws {
+        static func read(_ description: String) throws -> Self? {
             let (label, number) = try taggedValue(description)
-            guard let role = Self(code: number) else { throw InstallGuardError.systemFailure }
-            var expected = role.label
-            if number & Self.legacy != 0 { expected = "legacy " + expected }
-            if number & Self.curated != 0 { expected = "curated " + expected }
-            // Do not treat an unknown type or modifier as a proven role.
-            guard label == expected else { throw InstallGuardError.systemFailure }
-            self = role
+            // Known spellings must agree with their tag. An unfamiliar spelling
+            // doesn't inherit the semantics of a coincidentally matching number.
+            var base = label
+            var modifiers: UInt64 = 0
+            if base.hasPrefix("curated ") {
+                base = base.dropFirst("curated ".count)
+                modifiers |= Self.curated
+            }
+            if base.hasPrefix("legacy ") {
+                base = base.dropFirst("legacy ".count)
+                modifiers |= Self.legacy
+            }
+            if let role = allCases.first(where: { $0.label == base }) {
+                guard number == UInt64(role.rawValue) | modifiers else { throw InstallGuardError.systemFailure }
+                return role
+            }
+            guard label.wholeMatch(of: #/[A-Za-z][A-Za-z0-9-]*(?: [A-Za-z][A-Za-z0-9-]*)*/#) != nil else {
+                throw InstallGuardError.systemFailure
+            }
+            return nil
         }
 
         var label: String {
@@ -422,19 +459,24 @@ private extension BackgroundItemDump {
     static let helperLabel = UninstallHelperProof.label
 
     private static func evidence(for fields: [Field: String], identifier: ItemIdentifier, embedded: [String],
-                                 role: Role, state: DispositionState) throws -> BackgroundItemEvidence {
+                                 role: Role?, state: DispositionState, systemScope: Bool) throws -> BackgroundItemEvidence {
         let all = Set(UninstallServiceKind.allCases)
-        let attributed: Set<UninstallServiceKind> = role.service.map { [$0] } ?? all
+        let attributed: Set<UninstallServiceKind> = role?.service.map { [$0] } ?? all
         var matches: Set<UninstallServiceKind> = []
         let associated = try fields[.associatedBundleIDs].map { try list($0[...]) } ?? []
         let bundles = [fields[.bundleIdentifier]].compactMap { $0 }.filter { $0 != "(null)" } + associated
         guard bundles.allSatisfy(isIdentifierToken) else { throw InstallGuardError.systemFailure }
         let parent = try fields[.parentIdentifier].map(ItemIdentifier.init)
+        let references = try bundles.map(ItemIdentifier.init) + [parent].compactMap { $0 }
+        let children = try embedded.map { value in
+            let reference = try ItemIdentifier(value)
+            return (reference: reference, service: try reference.referencedService())
+        }
         let teams = Set([fields[.teamIdentifier], identifier.team, parent?.team].compactMap { $0 }.filter { $0 != "(null)" })
 
         // A helper can refer to its owning app without registering that app at
         // login. Use the containing record's role for those attributions.
-        for reference in try bundles.map(ItemIdentifier.init) + [parent].compactMap({ $0 }) {
+        for reference in references {
             guard let service = try reference.referencedService() else { continue }
             matches.formUnion(service == .menuBarApp ? attributed : [service])
             if let prefix = reference.prefix, prefix != service { matches.insert(prefix) }
@@ -449,11 +491,12 @@ private extension BackgroundItemDump {
                 matches.formUnion(attributed)
             } else {
                 matches.insert(service)
-                if let service = role.service { matches.insert(service) }
+                if let service = role?.service { matches.insert(service) }
             }
             if let prefix = identifier.prefix { matches.insert(prefix) }
             if identifier.hasUnknownServiceRole { matches.formUnion(all) }
-        } else if role == .userItem, identifier.path == nil, !isIdentifierToken(String(identifier.value)) {
+        } else if role == .userItem, !identifier.isOpaque, identifier.path == nil,
+                  !isIdentifierToken(String(identifier.value)) {
             throw InstallGuardError.systemFailure
         }
         for field in [Field.url, .executablePath] {
@@ -464,29 +507,50 @@ private extension BackgroundItemDump {
                 matches.formUnion(attributed)
             } else {
                 matches.insert(service)
-                if let recordService = role.service { matches.insert(recordService) }
+                if let recordService = role?.service { matches.insert(recordService) }
             }
+        }
+        let hasOpaqueRequirement = identifier.isOpaque || references.contains(where: \.isOpaque) ||
+            children.contains { $0.reference.isOpaque }
+        guard let role, !hasOpaqueRequirement else {
+            // Unknown roles and opaque requirements can only be ignored in
+            // fully parsed records whose identities and paths are unrelated.
+            let includesAppFamily = role == nil || role == .backgroundTasks || role == .dockTile
+            guard matches.isEmpty, !children.contains(where: { $0.service != nil }),
+                  !fields.values.contains(where: { ItemIdentifier.mentionsNightr($0, includesAppFamily: includesAppFamily) }),
+                  !embedded.contains(where: { ItemIdentifier.mentionsNightr($0, includesAppFamily: includesAppFamily) }),
+                  fields[.name].map({ comparisonIdentity($0).lowercased() }) != "nightr" else {
+                throw InstallGuardError.systemFailure
+            }
+            return BackgroundItemEvidence()
         }
         var record = BackgroundItemEvidence(conflicts: matches)
         var dormant: UninstallServiceKind?
         if let direct = ownService, role.service == direct, identifier.canDescribe(role) {
-            if state == .registered {
+            if state.isPositive {
                 record.registered.insert(direct)
-            } else if state == .disabled, role.tombstoneService == direct, identifier.exactRegistration == direct,
-                      matches == [direct], teams.count <= 1 {
-                dormant = direct
-                record.conflicts.remove(direct)
-                if let parent, let name = parent.attributionName {
-                    record.tombstones.insert(.init(direct, parent: name, parentRole: parent.roleCode, team: teams.first))
+            }
+            if role.tombstoneService == direct, identifier.exactRegistration == direct, matches == [direct],
+               teams.count <= 1 {
+                let link = parent.flatMap { parent in
+                    parent.attributionName.map {
+                        BackgroundItemEvidence.ChildLink(direct, parent: $0, parentRole: parent.roleCode, team: teams.first)
+                    }
+                }
+                if state == .disabled {
+                    dormant = direct
+                    record.conflicts.remove(direct)
+                    if let link { record.tombstones.insert(link) }
+                } else if systemScope, direct == .powerHelper, let link {
+                    record.possibleHelpers.insert(link)
                 }
             }
         }
         // A disabled container can still declare an active child. Only an
         // exact declaration backed by a separate tombstone with compatible
         // parent and signing attribution can be cleared.
-        for value in embedded {
-            let reference = try ItemIdentifier(value)
-            guard let service = try reference.referencedService() else { continue }
+        for (reference, child) in children {
+            guard let service = child else { continue }
             let childTeams = teams.union([reference.team].compactMap { $0 })
             if state == .disabled, reference.exactRegistration == service, dormant != service,
                let name = identifier.attributionName, identifier.canDescribe(role), childTeams.count <= 1 {
@@ -497,10 +561,23 @@ private extension BackgroundItemDump {
                 if reference.hasUnknownServiceRole { record.conflicts.formUnion(all) }
             }
         }
+        // A system app can carry its helper's pending approval. Defer only
+        // this record's app evidence, and only for an exact helper declaration
+        // that a separate record in this UID can corroborate.
+        if systemScope, role == .app, state == .disabledPending, identifier.exactRegistration == .menuBarApp,
+           matches == [.menuBarApp], children.count == 1, let child = children.first?.reference,
+           child.exactRegistration == .powerHelper, let name = identifier.attributionName {
+            let childTeams = teams.union([child.team].compactMap { $0 })
+            if childTeams.count <= 1 {
+                record.conflicts.remove(.menuBarApp)
+                record.registered.remove(.menuBarApp)
+                record.pendingSystemApps.insert(.init(.powerHelper, parent: name, parentRole: role.rawValue, team: childTeams.first))
+            }
+        }
         if role == .backgroundTasks || role == .dockTile {
             // A related task or Dock plug-in does not establish which Nightr
             // registrations are absent, even if it has no standalone URL.
-            if !record.possibleServices.isEmpty || identifier.value.hasPrefix(appID + ".") {
+            if !record.projections.possible.isEmpty || identifier.value.hasPrefix(appID + ".") {
                 record.conflicts.formUnion(all)
             }
         }
@@ -527,6 +604,7 @@ private extension BackgroundItemDump {
 
     private struct ItemIdentifier {
         let value: Substring
+        let isOpaque: Bool
         private let role: Role?
         let team: String?
         private let hasFormatting: Bool
@@ -535,18 +613,33 @@ private extension BackgroundItemDump {
         init(_ raw: String) throws {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             var value = trimmed[...]
+            var opaque = false
             if Self.isRequirement(value) {
-                // These older dumps print a designated requirement as the
-                // identifier. Extract its one leading token from the known
-                // description; do not interpret any certificate predicates.
-                guard let alias = value.wholeMatch(of: Self.requirementAlias), isIdentifierToken(String(alias.1)) else {
-                    throw InstallGuardError.systemFailure
+                if let alias = Self.requirementIdentifier(value) {
+                    value = alias
+                } else {
+                    guard Self.isCompleteOpaqueRequirement(value), !Self.mentionsNightr(trimmed) else {
+                        throw InstallGuardError.systemFailure
+                    }
+                    opaque = true
                 }
-                value = alias.1
             }
             let comparison = comparisonIdentity(String(value))
             hasFormatting = trimmed != raw || comparison.utf8.count != value.utf8.count
-            value = comparison[...]
+            let parts = Self.identifierParts(comparison[...])
+            // Comparison-only normalization must not turn malformed raw
+            // requirement syntax into a recognized alias.
+            guard opaque || !Self.isRequirement(parts.value) else { throw InstallGuardError.systemFailure }
+            self.value = parts.value
+            isOpaque = opaque
+            role = parts.role
+            team = parts.team
+            hasRolePrefix = parts.hasRolePrefix
+        }
+
+        private static func identifierParts(_ raw: Substring)
+            -> (value: Substring, role: Role?, team: String?, hasRolePrefix: Bool) {
+            var value = raw
             var role: Role?
             var rolePrefix = false
             if let dot = value.firstIndex(of: ".") {
@@ -567,32 +660,92 @@ private extension BackgroundItemDump {
                     value = value[value.index(after: dot)...]
                 }
             }
-            guard !Self.isRequirement(value) else { throw InstallGuardError.systemFailure }
-            self.value = value
-            self.role = role
-            self.team = team
-            hasRolePrefix = rolePrefix
+            return (value, role, team, rolePrefix)
         }
 
-        private static let requirementAlias = #/
-            identifier\x20+"([^"\\]+)"
-            (?:\x20+and\x20+anchor\x20+apple\x20+generic
-                (?:\x20+and\x20+certificate\x20+
-                    (?:
-                        (?:[0-9]+|leaf)\[field\.[0-9]+(?:\.[0-9]+)+\]\x20+(?:exists|\/\*\x20+exists\x20+\*\/)
-                        | leaf\[subject\.OU\]\x20*=\x20*(?:[A-Z0-9]{10}|"[A-Z0-9]{10}")
-                        | leaf\[subject\.CN\]\x20*=\x20*"Apple\x20Development:\x20+[^"\\]+\x20+\([A-Z0-9]{10}\)"
-                    )
-                )*
-            )?
+        private static let certificateClauses = #/
+            (?:\x20+and\x20+certificate\x20+
+                (?:
+                    (?:[0-9]+|leaf)\[field\.[0-9]+(?:\.[0-9]+)+\]\x20+(?:exists|\/\*\x20+exists\x20+\*\/)
+                    | leaf\[subject\.OU\]\x20*=\x20*(?:[A-Z0-9]{10}|"[A-Z0-9]{10}")
+                    | leaf\[subject\.CN\]\x20*=\x20*"Apple\x20Development:\x20+[^"\\]+\x20+\([A-Z0-9]{10}\)"
+                    | root\x20*=\x20*H"[0-9A-Fa-f]{40}"
+                )
+            )*
             /#
 
+        private static func requirementIdentifier(_ expression: Substring) -> Substring? {
+            // Extract only a single leading identity from recognized printed
+            // forms. Certificate clauses are grammar, not evaluated predicates.
+            let leadingAnchor = expression.prefixMatch(of: #/anchor\x20+apple\x20+generic\x20+and\x20+/#)
+            let body = leadingAnchor.map { expression[$0.range.upperBound...] } ?? expression
+            guard let id = body.prefixMatch(of: #/identifier\x20+"([^"\\]+)"/#),
+                  isIdentifierToken(String(id.1)) else { return nil }
+            let tail = body[id.range.upperBound...]
+            if tail.isEmpty || tail.wholeMatch(of: #/\x20+and\x20+certificate\x20+root\x20*=\x20*H"[0-9A-Fa-f]{40}"/#) != nil {
+                return id.1
+            }
+            if leadingAnchor != nil { return tail.wholeMatch(of: certificateClauses) != nil ? id.1 : nil }
+            guard let anchor = tail.prefixMatch(of: #/\x20+and\x20+anchor\x20+apple\x20+generic/#),
+                  tail[anchor.range.upperBound...].wholeMatch(of: certificateClauses) != nil else { return nil }
+            return id.1
+        }
+
         private static func isRequirement(_ value: Substring) -> Bool {
-            value.firstMatch(of: #/(?:^|[ (])(?i:identifier)\x20*"/#) != nil
+            value.firstMatch(of: #/(?:^|[ (])(?i:identifier)\x20*"/#) != nil ||
+                value.prefixMatch(of: #/(?:\(\x20*)*(?:anchor\x20+(?:apple|trusted)\b|certificate\x20+(?:leaf|root|[0-9]+)\b|cdhash\x20+H"|(?:entitlement|info)\[|platform\x20*=|notarized\b)/#) != nil
+        }
+
+        private static func isCompleteOpaqueRequirement(_ value: Substring) -> Bool {
+            // Boundaries only. New predicate content remains opaque; a
+            // truncated quote, group, or conjunction still isn't a full value.
+            var closers: [Character] = []
+            var quoted = false
+            var escaped = false
+            for character in value {
+                if quoted {
+                    if escaped { escaped = false }
+                    else if character == "\\" { escaped = true }
+                    else if character == "\"" { quoted = false }
+                } else {
+                    switch character {
+                    case "\"": quoted = true
+                    case "(": closers.append(")")
+                    case "[": closers.append("]")
+                    case ")", "]":
+                        guard closers.popLast() == character else { return false }
+                    default: break
+                    }
+                }
+            }
+            return !quoted && closers.isEmpty && !value.hasSuffix(" and") && !value.hasSuffix(" or") && !value.hasSuffix("=")
+        }
+
+        static func mentionsNightr(_ raw: String, includesAppFamily: Bool = false) -> Bool {
+            let text = comparisonIdentity(raw)
+            guard text.lowercased().contains("nightr") || text.contains("%") else { return false }
+            let words = #/[\p{L}\p{M}\p{N}._@-]+/#
+            for match in text.matches(of: words) {
+                let name = identifierParts(match.output).value
+                if service(named: name) != nil || (includesAppFamily && name.hasPrefix(appID + ".")) { return true }
+            }
+            // Quoted paths can contain spaces; also inspect bare path/URL
+            // tokens in opaque descriptions. Normalize only candidate values.
+            let quoted = text.matches(of: #/"([^"\\]+)"/#).map(\.1)
+            let bare = text.split { $0.isWhitespace || "\\\"'()[]{},;=<>?#".contains($0) }
+            return (quoted + bare).contains { candidate in
+                guard candidate.contains("/") || candidate.contains("%"),
+                      let path = try? normalizedPath(String(candidate), isURL: true) else { return false }
+                return pathService(path) != nil
+            }
         }
 
         var service: UninstallServiceKind? {
-            switch value {
+            isOpaque ? nil : Self.service(named: value)
+        }
+
+        private static func service(named name: Substring) -> UninstallServiceKind? {
+            switch name {
             case appID: return .menuBarApp
             case agentLabel: return .loginAgent
             case helperLabel: return .powerHelper
@@ -606,7 +759,8 @@ private extension BackgroundItemDump {
 
         // A parent identifier may be a developer name, not a service label.
         var attributionName: String? {
-            guard !hasFormatting, !value.isEmpty, value != "(null)", !hasRolePrefix || role != nil else { return nil }
+            guard !isOpaque, !hasFormatting, !value.isEmpty, value != "(null)", !hasRolePrefix || role != nil
+            else { return nil }
             return String(value)
         }
 
@@ -628,9 +782,13 @@ private extension BackgroundItemDump {
         }
 
         func referencedService() throws -> UninstallServiceKind? {
+            if isOpaque { return nil }
             if let service { return service }
-            guard let path else { return nil }
-            return pathService(try normalizedPath(path, isURL: true))
+            if let path { return pathService(try normalizedPath(path, isURL: true)) }
+            guard !Self.mentionsNightr(String(value)) else {
+                throw InstallGuardError.systemFailure
+            }
+            return nil
         }
     }
 
