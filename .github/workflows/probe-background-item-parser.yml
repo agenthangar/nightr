@@ -2,6 +2,9 @@ name: Verify the background-item inventory parser (#66)
 on:
   push:
     branches: [ci/nightr-66-inventory-compatibility]
+    paths:
+      - .github/workflows/probe-background-item-parser.yml
+      - Sources/NightrInstallProtocol/**
 permissions:
   contents: read
 jobs:
@@ -89,7 +92,7 @@ jobs:
 
           def injected(kind="app (0x2)", ident="2.ai.nightr.app", url="file:///Applications/Nightr.app/",
                        disposition="[enabled, disallowed, not notified] (0x1)", name="Synthetic Nightr",
-                       embedded=None, legacy=False):
+                       embedded=None, legacy=False, parent=None, last_use=None):
               fields = {"UUID": "1F2E3D4C-0000-0000-0000-000000000001", "Name": name,
                         "Developer Name": "Synthetic Developer", "Type": kind, "Flags": "[  ] (0)",
                         "Disposition": disposition, "Identifier": ident, "URL": url, "Generation": "0"}
@@ -97,6 +100,10 @@ jobs:
               if legacy:
                   header = other_user[:4] + [" ServiceManagement migrated: true", " SharedFileList migrated: true", ""] + other_user[4:]
                   del fields["Flags"]
+              if last_use:
+                  fields["Last Use"] = last_use
+              if parent:
+                  fields["Parent Identifier"] = parent
               rows = header + [f"{field:>21}: {value}" for field, value in fields.items()]
               if embedded is not None:
                   rows.extend(["  Embedded Item Identifiers:", f"    #1: {embedded}"])
@@ -127,4 +134,18 @@ jobs:
           related_unknown = parse(injected(future_type, "ai.nightr.app"))
           assert related_unknown is None or ("menuBarApp" not in related_unknown[0] and "menuBarApp" in related_unknown[1])
           print("Legacy metadata and unrelated new roles preserve proof; a related unknown role does not.")
+          activity = "8192.ai.nightr.app"
+          assert parse(injected("background tasks (0x2000)", activity, "(null)",
+                                "[enabled, disallowed, notified] (0x9)", "Synthetic Nightr - background tasks",
+                                parent="2.ai.nightr.app", last_use="2026-11-29 20:36:26+01:00")) == (expected, set(), set())
+          assert parse(injected("background tasks (0x2000)", activity, "(null)",
+                                "[enabled, allowed, notified] (0xb)", "Synthetic Nightr - background tasks",
+                                parent="2.ai.nightr.app")) == (expected, set(), set())
+          assert parse(injected(disposition=disabled, embedded=activity)) == (expected, set(), set())
+          assert parse(injected(embedded=activity)) == (expected - {"menuBarApp"}, {"menuBarApp"}, {"menuBarApp"})
+          ambiguous = parse(injected("background tasks (0x2000)", activity,
+                                     "Contents/Library/LaunchDaemons/ai.nightr.powerhelper.plist",
+                                     parent="2.ai.nightr.app"))
+          assert ambiguous is None or ("powerHelper" not in ambiguous[0] and "powerHelper" in ambiguous[1])
+          print("Exact macOS background activity preserves absence; active or ambiguous service proof still blocks.")
           PY

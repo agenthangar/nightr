@@ -65,18 +65,22 @@ private struct BackgroundItemEvidence {
     var pendingSystemApps: Set<ChildLink> = []
     var possibleHelpers: Set<ChildLink> = []
 
-    // Reconcile declarations only within this UID. A tombstone never
-    // cancels an enabled, pending, or otherwise inconclusive record.
+    // Reconcile declarations only within this UID, preserving independent
+    // registration and conflict evidence.
     var projections: (possible: Set<UninstallServiceKind>, registered: Set<UninstallServiceKind>) {
-        let byIdentity = Dictionary(grouping: tombstones, by: \.identity)
+        let tombstonesByParent = Dictionary(grouping: tombstones, by: \.identity)
         var possible = conflicts
         for declaration in declarations {
-            let resolved = byIdentity[declaration.identity]?.contains { declaration.isCompatible(with: $0) } == true
+            let resolved = tombstonesByParent[declaration.identity]?.contains { declaration.isCompatible(with: $0) } == true
             if !resolved { possible.insert(declaration.identity.service) }
         }
         var registrations = registered
         let helpersByParent = Dictionary(grouping: possibleHelpers, by: \.identity)
         for app in pendingSystemApps {
+            // A compatible tombstone resolves both the container attribution
+            // and its helper declaration. Other helpers resolve only the former.
+            if tombstonesByParent[app.identity]?.contains(where: { app.isCompatible(with: $0) }) == true { continue }
+            possible.insert(app.identity.service)
             let hasHelper = helpersByParent[app.identity]?.contains { app.isCompatible(with: $0) } == true
             if !hasHelper {
                 possible.insert(.menuBarApp)
@@ -190,6 +194,7 @@ private struct BackgroundItemDump {
     mutating func readRecord(systemScope: Bool) throws -> (uuid: UUID, evidence: BackgroundItemEvidence) {
         var fields: [Field: String] = [:]
         var embedded: [String]?
+        var hasPaddedFields = false
         while !isAtScopeEnd, let next = rows.first, !next.hasPrefix(" #") {
             let row = try take()
             if row == Self.embeddedHeading {
@@ -206,6 +211,7 @@ private struct BackgroundItemDump {
             guard !value.isEmpty, field != .lastUse || Self.validLastUse(text) else {
                 throw InstallGuardError.systemFailure
             }
+            if value != text { hasPaddedFields = true }
             fields[field] = value
         }
         guard let uuid = fields[.uuid], fields[.name] != nil, fields[.developerName] != nil,
@@ -219,7 +225,11 @@ private struct BackgroundItemDump {
         if let flags = fields[.flags] { _ = try Self.list(Self.taggedValue(flags).label) }
         let role = try Role.read(type)
         let state = try Self.dispositionState(disposition)
-        return (try Self.uuid(uuid[...]),
+        let recordUUID = try Self.uuid(uuid[...])
+        if !hasPaddedFields, embedded == nil, Self.isBackgroundActivity(fields) {
+            return (recordUUID, BackgroundItemEvidence())
+        }
+        return (recordUUID,
                 try Self.evidence(for: fields, identifier: ItemIdentifier(identifier), embedded: embedded ?? [],
                                   role: role, state: state, systemScope: systemScope))
     }
@@ -457,6 +467,23 @@ private extension BackgroundItemDump {
     static let agentLabel = "ai.nightr.agent"
     static let appPath = "/applications/nightr.app"
     static let helperLabel = UninstallHelperProof.label
+    static let backgroundActivityID = "\(Role.backgroundTasks.rawValue).\(appID)"
+
+    private static func isBackgroundActivity(_ fields: [Field: String]) -> Bool {
+        // macOS 27 reports activity alongside the app's separate login
+        // record. Recognize the allowed and disallowed null-URL forms.
+        let disposition = fields[.disposition]
+        guard fields[.type] == "background tasks (0x2000)",
+              disposition == "[enabled, disallowed, notified] (0x9)" ||
+                disposition == "[enabled, allowed, notified] (0xb)",
+              fields[.identifier] == backgroundActivityID, fields[.parentIdentifier] == "\(Role.app.rawValue).\(appID)",
+              fields[.url] == "(null)",
+              fields[.bundleIdentifier, default: "(null)"] == "(null)",
+              fields[.executablePath, default: "(null)"] == "(null)",
+              fields[.associatedBundleIDs] == nil else { return false }
+        return ![Field.name, .developerName, .flags].compactMap { fields[$0] }
+            .contains { ItemIdentifier.mentionsNightr($0, includesAppFamily: true) }
+    }
 
     private static func evidence(for fields: [Field: String], identifier: ItemIdentifier, embedded: [String],
                                  role: Role?, state: DispositionState, systemScope: Bool) throws -> BackgroundItemEvidence {
@@ -468,10 +495,6 @@ private extension BackgroundItemDump {
         guard bundles.allSatisfy(isIdentifierToken) else { throw InstallGuardError.systemFailure }
         let parent = try fields[.parentIdentifier].map(ItemIdentifier.init)
         let references = try bundles.map(ItemIdentifier.init) + [parent].compactMap { $0 }
-        let children = try embedded.map { value in
-            let reference = try ItemIdentifier(value)
-            return (reference: reference, service: try reference.referencedService())
-        }
         let teams = Set([fields[.teamIdentifier], identifier.team, parent?.team].compactMap { $0 }.filter { $0 != "(null)" })
 
         // A helper can refer to its owning app without registering that app at
@@ -510,6 +533,12 @@ private extension BackgroundItemDump {
                 if let recordService = role?.service { matches.insert(recordService) }
             }
         }
+        let activityContainer = role == .app && identifier.exactRegistration == .menuBarApp &&
+            matches == [.menuBarApp] && teams.count <= 1
+        let children = try embedded.filter { !activityContainer || $0 != backgroundActivityID }.map { value in
+            let reference = try ItemIdentifier(value)
+            return (reference: reference, service: try reference.referencedService())
+        }
         let hasOpaqueRequirement = identifier.isOpaque || references.contains(where: \.isOpaque) ||
             children.contains { $0.reference.isOpaque }
         guard let role, !hasOpaqueRequirement else {
@@ -523,6 +552,18 @@ private extension BackgroundItemDump {
                 throw InstallGuardError.systemFailure
             }
             return BackgroundItemEvidence()
+        }
+        // A system app can carry its helper's pending approval. Defer this
+        // exact pair to scope reconciliation against a separate helper row.
+        if systemScope, role == .app, state == .disabledPending, identifier.exactRegistration == .menuBarApp,
+           matches == [.menuBarApp], children.count == 1, let child = children.first?.reference,
+           child.exactRegistration == .powerHelper, let name = identifier.attributionName {
+            let childTeams = teams.union([child.team].compactMap { $0 })
+            if childTeams.count <= 1 {
+                let link = BackgroundItemEvidence.ChildLink(.powerHelper, parent: name, parentRole: role.rawValue,
+                                                            team: childTeams.first)
+                return BackgroundItemEvidence(pendingSystemApps: [link])
+            }
         }
         var record = BackgroundItemEvidence(conflicts: matches)
         var dormant: UninstallServiceKind?
@@ -559,19 +600,6 @@ private extension BackgroundItemDump {
                 record.conflicts.insert(reference.prefix ?? service)
                 if service != .menuBarApp { record.conflicts.insert(service) }
                 if reference.hasUnknownServiceRole { record.conflicts.formUnion(all) }
-            }
-        }
-        // A system app can carry its helper's pending approval. Defer only
-        // this record's app evidence, and only for an exact helper declaration
-        // that a separate record in this UID can corroborate.
-        if systemScope, role == .app, state == .disabledPending, identifier.exactRegistration == .menuBarApp,
-           matches == [.menuBarApp], children.count == 1, let child = children.first?.reference,
-           child.exactRegistration == .powerHelper, let name = identifier.attributionName {
-            let childTeams = teams.union([child.team].compactMap { $0 })
-            if childTeams.count <= 1 {
-                record.conflicts.remove(.menuBarApp)
-                record.registered.remove(.menuBarApp)
-                record.pendingSystemApps.insert(.init(.powerHelper, parent: name, parentRole: role.rawValue, team: childTeams.first))
             }
         }
         if role == .backgroundTasks || role == .dockTile {
