@@ -1,0 +1,107 @@
+name: Observe current macOS background-item layout (#66)
+on:
+  push:
+    branches: [ci/nightr-66-inventory-parser]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'agenthangar/nightr'
+    runs-on: xcode-27
+    timeout-minutes: 24
+    env:
+      NIGHTR_TEAM_ID: ${{ vars.NIGHTR_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Read inventory before and after opening the signed app with services excluded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/sw_vers
+          python3 - <<'PY'
+          from collections import Counter
+          import hashlib, importlib.util, json, os, re, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import check_installer as checks
+          import check_upgrade as upgrade
+
+          upgrade.require_runner(True)
+          checks.require_fresh()
+
+          def observe(stage):
+              result = subprocess.run(
+                  ["/usr/bin/sudo", "-n", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin",
+                   "LC_ALL=C", "/usr/bin/sfltool", "dumpbtm"],
+                  capture_output=True, check=True, timeout=5)
+              assert not result.stderr and 0 < len(result.stdout) <= 2 * 1024 * 1024
+              data = result.stdout.decode()
+              headings, fields, types, nightr = [], Counter(), Counter(), []
+              for row in data.splitlines():
+                  line = row.strip()
+                  if line.startswith("Records for UID"):
+                      headings.append(line.split(" : ", 1)[0])
+                  elif re.match(r"^#\d+:$", line):
+                      fields["item"] += 1
+                  elif match := re.fullmatch(r"([A-Za-z][.A-Za-z\s-]+):(?: (.*))?", line):
+                      name, value = match.groups()
+                      fields[name] += 1
+                      if name == "Type":
+                          types[value] += 1
+                      if value and re.search(r"ai\.nightr(?:[. ]|$)|/Applications/Nightr\.app(?:/|$)", value):
+                          nightr.append((name, value))
+              print(stage, "scopes:", headings, "fields:", dict(fields), "types:", dict(types),
+                    "Nightr entries:", nightr, "final blank lines:", len(data) - len(data.rstrip("\n")), flush=True)
+
+          observe("Before install")
+          root = Path(os.environ["RUNNER_TEMP"])
+          archive = root / "diagnostic-candidate.zip"
+          with archive.open("wb") as stream:
+              subprocess.run(["gh", "api", "repos/agenthangar/nightr/actions/artifacts/18388543170/zip"],
+                             stdout=stream, check=True, timeout=300)
+          with archive.open("rb") as stream:
+              assert hashlib.file_digest(stream, "sha256").hexdigest() == "18fb81cd421573e2429db047893fcdb665aea561e1865cff7437317216754ec1"
+          with zipfile.ZipFile(archive) as artifact:
+              artifact.extract("nightr-release.json", root)
+              image = Path(artifact.extract("Nightr-0.1.6-universal.dmg", root))
+          manifest = upgrade.load_candidate(root / "nightr-release.json", image, "0.1.6")
+          team = os.environ["NIGHTR_TEAM_ID"]
+          assert manifest["teamID"] == team
+          checks.run([sys.executable, checks.ROOT / "scripts/verify_release.py", "--current-candidate",
+                      "--dmg", image, "--team-id", team, "--version", "0.1.6"], timeout=420)
+          with tempfile.TemporaryDirectory(prefix="nightr-inventory-probe-") as temp:
+              with checks.installer.mounted_dmg(image, Path(temp)) as mount:
+                  package = mount / "Nightr.pkg"
+                  checks.installer.verify_package(package, team)
+                  checks.run(["/usr/bin/sudo", "-n", "/usr/sbin/installer", "-pkg", package, "-target", "/"], timeout=420)
+          checks.verify_installation(team, "0.1.6")
+          observe("After command-line install")
+
+          path = checks.installer.APP / "Contents/Resources/libexec/nightr_install.py"
+          spec = importlib.util.spec_from_file_location("nightr_signed_installer", path)
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          wait_for_apps = upgrade.wait_for_apps
+
+          def observe_app(count):
+              result = wait_for_apps(count)
+              if count == 2:
+                  observe("During signed desktop open with services excluded")
+              return result
+
+          report = {}
+          with patch.object(upgrade, "wait_for_apps", observe_app):
+              upgrade.verify_handoff(SimpleNamespace(disposable_github_runner=True), module, report)
+          assert report["signedHandoff"]["serviceExclusion"] == "passed"
+          checks.require_quiet()
+          observe("After signed app retirement")
+          PY
