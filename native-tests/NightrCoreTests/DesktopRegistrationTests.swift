@@ -629,6 +629,214 @@ final class DesktopRegistrationTests: XCTestCase {
         }
     }
 
+    @MainActor func testFirstRunNotFoundPermissionFailurePersistsPendingRemovalAndRetries() async throws {
+        let directory = try registrationDirectory()
+        let store = SettingsStore(url: directory.appendingPathComponent("config.json"))
+        let gate = DesktopRegistrationGate(directory: directory, expectedUID: getuid(), now: { 0 })
+        let owner = try await registrationController(in: directory, store: store)
+        let main = FakeDesktopService("main", .notFound)
+        let agent = FakeDesktopService("agent", .notFound)
+        for service in [main, agent] {
+            // Code 1 is not the exact job-not-found result. Even a final
+            // notFound status must leave this removal unresolved.
+            service.unregisterError = syntheticJobNotFoundError(code: 1)
+            service.statusBeforeUnregisterFailure = .notFound
+            service.afterUnregister = .notFound
+        }
+        let services = [main, agent]
+        var disabled = Settings()
+        disabled.launchAtLogin = false
+        let saved = try store.commit(disabled, expected: nil)
+        let savedBytes = try Data(contentsOf: store.url)
+        var finished = false
+        do {
+            try await finishLoginSave(saved, in: store, gate: gate, services: services, apply: {
+                try await applyLoginSave($0, to: owner)
+            }, finished: { finished = true })
+            XCTFail("A generic permission error must not confirm login removal")
+        } catch let pending as SettingsStore.LoginRemovalPendingError {
+            XCTAssertEqual(pending.commitID, saved.id)
+            XCTAssertTrue(pending.localizedDescription.contains("Synthetic ServiceManagement failure"))
+            XCTAssertTrue(store.canFinishSaveWithPendingRemoval(saved, error: pending))
+        }
+        XCTAssertFalse(finished)
+        XCTAssertEqual(try Data(contentsOf: store.url), savedBytes)
+        XCTAssertFalse(try store.load().launchAtLogin)
+        XCTAssertEqual(main.actions, ["unregister"])
+        XCTAssertEqual(agent.actions, [])
+
+        let reopened = SettingsStore(url: store.url)
+        let retry = try XCTUnwrap(reopened.loadForEditing().pendingLoginRemoval)
+        XCTAssertEqual(retry.id, saved.id)
+        XCTAssertTrue(try reopened.isCurrentPendingLoginRemoval(saved.id))
+        do {
+            // A subsequent Guided Continue may re-deliver the same receipt,
+            // but another ambiguous removal still cannot be called success.
+            try await finishLoginSave(retry, in: reopened, gate: gate, services: services, apply: {
+                try await applyLoginSave($0, to: owner)
+            }, finished: { finished = true })
+            XCTFail("The repeated same-receipt removal must remain pending")
+        } catch let pending as SettingsStore.LoginRemovalPendingError {
+            XCTAssertEqual(pending.commitID, saved.id)
+        }
+        XCTAssertFalse(finished)
+        XCTAssertTrue(try reopened.isCurrentPendingLoginRemoval(saved.id))
+        XCTAssertEqual(try Data(contentsOf: store.url), savedBytes)
+        XCTAssertEqual(main.actions, ["unregister", "unregister"])
+        XCTAssertEqual(agent.actions, [])
+
+        main.unregisterError = nil
+        agent.unregisterError = nil
+        try await finishLoginSave(retry, in: reopened, gate: gate, services: services, apply: {
+            try await applyLoginSave($0, to: owner)
+        }, finished: { finished = true })
+        XCTAssertTrue(finished)
+        XCTAssertNil(try reopened.loadForEditing().pendingLoginRemoval)
+        XCTAssertFalse(try reopened.isCurrentPendingLoginRemoval(saved.id))
+        XCTAssertEqual(main.actions, ["unregister", "unregister", "unregister"])
+        XCTAssertEqual(agent.actions, ["unregister"])
+        XCTAssertEqual(main.status, .notFound)
+        XCTAssertEqual(agent.status, .notFound)
+    }
+
+    @MainActor func testLoginRemovalPendingErrorTracksAcknowledgedUnrelatedReceipt() async throws {
+        let directory = try registrationDirectory()
+        let store = SettingsStore(url: directory.appendingPathComponent("config.json"))
+        let gate = DesktopRegistrationGate(directory: directory, expectedUID: getuid(), now: { 0 })
+        let owner = try await registrationController(in: directory, store: store)
+        let main = FakeDesktopService("main", .enabled)
+        main.unregisterFailure = true
+        var disabled = Settings()
+        disabled.launchAtLogin = false
+        let first = try store.commit(disabled, expected: nil)
+        var unrelated = disabled
+        unrelated.batteryBelow = 30
+        var currentCommit: SettingsStore.Commit?
+        var delivered: [UUID] = []
+        var finished = false
+        do {
+            try await finishLoginSave(first, in: store, gate: gate, services: [main], apply: {
+                delivered.append($0.id)
+                try await applyLoginSave($0, to: owner)
+                if $0.id == first.id {
+                    // Acknowledge A first, then save B while A's delivery is
+                    // still in progress. The controller accepts B next.
+                    currentCommit = try store.commit(unrelated, expected: first.bytes)
+                }
+            }, finished: { finished = true })
+            XCTFail("The synthetic unregister failure must remain pending")
+        } catch let pending as SettingsStore.LoginRemovalPendingError {
+            XCTAssertEqual(pending.commitID, currentCommit?.id)
+            XCTAssertNotEqual(pending.commitID, first.id)
+            XCTAssertFalse(store.canFinishSaveWithPendingRemoval(first, error: pending))
+            XCTAssertTrue(store.canFinishSaveWithPendingRemoval(try XCTUnwrap(currentCommit), error: pending))
+        }
+        let current = try XCTUnwrap(currentCommit)
+        XCTAssertEqual(delivered, [first.id, current.id])
+        XCTAssertFalse(finished)
+        XCTAssertEqual(try Data(contentsOf: store.url), current.bytes)
+        XCTAssertEqual(try store.loadForEditing().pendingLoginRemoval?.id, current.id)
+        XCTAssertFalse(try store.isCurrentPendingLoginRemoval(first.id))
+        XCTAssertTrue(try store.isCurrentPendingLoginRemoval(current.id))
+        XCTAssertEqual(main.actions, ["unregister"])
+
+        main.unregisterFailure = false
+        let retry = try XCTUnwrap(store.loadForEditing().pendingLoginRemoval)
+        try await finishLoginSave(retry, in: store, gate: gate, services: [main], apply: {
+            try await applyLoginSave($0, to: owner)
+        }, finished: { finished = true })
+        XCTAssertTrue(finished)
+        XCTAssertNil(try store.loadForEditing().pendingLoginRemoval)
+        XCTAssertEqual(main.actions, ["unregister", "unregister"])
+        XCTAssertEqual(try store.load(), unrelated)
+    }
+
+    @MainActor func testLoginRemovalPendingErrorIsErasedByControllerDeliveryFailure() async throws {
+        let directory = try registrationDirectory()
+        let store = SettingsStore(url: directory.appendingPathComponent("config.json"))
+        let gate = DesktopRegistrationGate(directory: directory, expectedUID: getuid(), now: { 0 })
+        let owner = try await registrationController(in: directory, store: store)
+        let main = FakeDesktopService("main", .enabled)
+        main.unregisterFailure = true
+        var disabled = Settings()
+        disabled.launchAtLogin = false
+        let first = try store.commit(disabled, expected: nil)
+        var unrelated = disabled
+        unrelated.batteryBelow = 30
+        let current = try store.commit(unrelated, expected: first.bytes)
+        var finished = false
+        do {
+            try await finishLoginSave(first, in: store, gate: gate, services: [main], apply: {
+                if $0.id == first.id { throw IPCError.invalid("Synthetic controller delivery failure") }
+                try await applyLoginSave($0, to: owner)
+            }, finished: { finished = true })
+            XCTFail("A controller failure must remain a delivery failure")
+        } catch {
+            XCTAssertFalse(error is SettingsStore.LoginRemovalPendingError)
+            XCTAssertTrue(error.localizedDescription.contains("Synthetic controller delivery failure"))
+            XCTAssertTrue(error.localizedDescription.contains("Synthetic unregister failure"))
+            XCTAssertFalse(store.canFinishSaveWithPendingRemoval(current, error: error))
+        }
+        XCTAssertFalse(finished)
+        XCTAssertEqual(try Data(contentsOf: store.url), current.bytes)
+        XCTAssertEqual(try store.loadForEditing().pendingLoginRemoval?.id, current.id)
+        XCTAssertEqual(main.actions, ["unregister"])
+    }
+
+    @MainActor func testOfflineSettingsSaveKeepsLoginRemovalPending() async throws {
+        let directory = try registrationDirectory()
+        let store = SettingsStore(url: directory.appendingPathComponent("config.json"))
+        let gate = DesktopRegistrationGate(directory: directory, expectedUID: getuid(), now: { 0 })
+        let main = FakeDesktopService("main", .enabled)
+        var disabled = Settings()
+        disabled.launchAtLogin = false
+        let saved = try store.commit(disabled, expected: nil)
+        do {
+            try await finishLoginSave(saved, in: store, gate: gate, services: [main], apply: { _ in
+                throw ControllerUnavailableError()
+            })
+            XCTFail("An absent controller cannot confirm delivery for removal")
+        } catch let unavailable as ControllerUnavailableError {
+            XCTAssertTrue(store.canFinishSaveWithPendingRemoval(saved, error: unavailable))
+        }
+        XCTAssertEqual(try store.load(), disabled)
+        XCTAssertEqual(try store.loadForEditing().pendingLoginRemoval?.id, saved.id)
+        XCTAssertEqual(main.actions, [])
+        XCTAssertEqual(main.status, .enabled)
+    }
+
+    @MainActor func testGuidedPendingRemovalContinuationRequiresSameReceiptAndHonorsNewerEnable() throws {
+        let directory = try registrationDirectory()
+        let store = SettingsStore(url: directory.appendingPathComponent("config.json"))
+        let gate = DesktopRegistrationGate(directory: directory, expectedUID: getuid(), now: { 0 })
+        let main = FakeDesktopService("main", .enabled)
+        var guide = SettingsStore.GuidedLoginChoice(enabled: true)
+        guide.enabled = false
+        let first = try XCTUnwrap(store.prepareGuidedLogin(&guide, gate: { gate }, services: { [main] }).commit)
+        let firstBytes = try Data(contentsOf: store.url)
+
+        // Guided Setup's second Continue uses this exact predicate. Reading it
+        // must not rewrite the saved preferences or consume the receipt.
+        XCTAssertTrue(try store.isCurrentPendingLoginRemoval(first.id))
+        XCTAssertEqual(try Data(contentsOf: store.url), firstBytes)
+
+        let unchanged = try store.load()
+        let newerOptOut = try store.commit(unchanged, expected: first.bytes)
+        XCTAssertEqual(newerOptOut.bytes, first.bytes)
+        XCTAssertNotEqual(newerOptOut.id, first.id)
+        XCTAssertFalse(try store.isCurrentPendingLoginRemoval(first.id))
+        XCTAssertTrue(try store.isCurrentPendingLoginRemoval(newerOptOut.id))
+
+        // A Settings or another window's enable supersedes the delivered
+        // opt-out; the old pending choice cannot authorize a guided advance.
+        _ = try gate.enableLoginAndSave([main]) {
+            try store.commit(Settings(), expected: newerOptOut.bytes)
+        }
+        XCTAssertFalse(try store.isCurrentPendingLoginRemoval(newerOptOut.id))
+        XCTAssertTrue(try store.load().launchAtLogin)
+        XCTAssertEqual(main.actions, [])
+    }
+
     @MainActor func testGuidedLoginRetryDoesNotReassertSupersededEnable() async throws {
         let directory = try registrationDirectory()
         let store = SettingsStore(url: directory.appendingPathComponent("config.json"))

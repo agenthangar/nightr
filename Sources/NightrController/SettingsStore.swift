@@ -212,6 +212,13 @@ public struct SettingsStore: Sendable {
             self.request = request
         }
     }
+    /// The preferences reached the controller, but macOS did not confirm every
+    /// login removal. Keep the receipt available for a later retry.
+    package struct LoginRemovalPendingError: LocalizedError {
+        package let commitID: UUID
+        let detail: String
+        package var errorDescription: String? { detail }
+    }
     private func readForEditing(from target: URL) throws -> (settings: Settings, bytes: Data?) {
         let bytes: Data
         do { bytes = try Data(contentsOf: target) }
@@ -224,6 +231,23 @@ public struct SettingsStore: Sendable {
         let defaults = try readForEditing(from: target)
         let pending = try pendingLoginPolicy(for: target, defaults: defaults.settings).map(removalCommit)
         return (defaults.settings, defaults.bytes, pending)
+    }
+
+    /// True only while the delivered opt-out is still the unresolved receipt.
+    /// Guided Setup uses this to allow a second Continue without rewriting or
+    /// clearing the removal obligation.
+    package func isCurrentPendingLoginRemoval(_ commitID: UUID) throws -> Bool {
+        try loadForEditing().pendingLoginRemoval?.id == commitID
+    }
+
+    /// Settings can finish saving unrelated preferences while the same
+    /// opt-out remains pending. An offline Settings window saves defaults
+    /// for the next owner without attempting to remove a login service.
+    package func canFinishSaveWithPendingRemoval(_ saved: Commit, error: Error) -> Bool {
+        guard error is ControllerUnavailableError || (error as? LoginRemovalPendingError)?.commitID == saved.id else {
+            return false
+        }
+        return (try? isCurrentPendingLoginRemoval(saved.id)) == true
     }
 
     private func pendingLoginPolicy(for target: URL, defaults: Settings) throws -> DesktopPolicy? {
@@ -260,7 +284,11 @@ public struct SettingsStore: Sendable {
                 guard var policy = try pendingLoginPolicy(for: target, defaults: defaults) else { return nil }
                 guard policy.id == acknowledged else { return try removalCommit(policy) }
                 guard try resolvedStartTarget() == target else { throw Self.editConflict }
-                _ = try DesktopRegistrationGate.updateLoginRegistration(services(), enabled: false)
+                do {
+                    _ = try DesktopRegistrationGate.updateLoginRegistration(services(), enabled: false)
+                } catch {
+                    throw LoginRemovalPendingError(commitID: policy.id, detail: error.localizedDescription)
+                }
                 // Settling removal doesn't publish a new desktop generation
                 // or change any unrelated next-run defaults.
                 policy.loginRemovalPending = nil

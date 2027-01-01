@@ -262,15 +262,18 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
     private let login: Login?
     private let observePower: @MainActor () async throws -> PowerStatus
     private let confirmUnloaded: (@MainActor () throws -> Void)?
+    private let budget: DesktopServiceRefreshBudget?
     private let unregister: @MainActor (Service) async throws -> Void
 
     package init(helper: Service, login: Login? = nil, observePower: @escaping @MainActor () async throws -> PowerStatus,
                  confirmUnloaded: (@MainActor () throws -> Void)? = nil,
+                 budget: DesktopServiceRefreshBudget? = nil,
                  unregister: @escaping @MainActor (Service) async throws -> Void) {
         self.helper = helper
         self.login = login
         self.observePower = observePower
         self.confirmUnloaded = confirmUnloaded
+        self.budget = budget
         self.unregister = unregister
     }
 
@@ -279,7 +282,7 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
     /// Read-only preflight so ordinary setup can proceed with a current helper
     /// and no eligible login work even when a controller owns a hold.
     package func preflight() async throws -> Work {
-        try Task.checkCancellation()
+        try checkTime()
         // Only explicit setup has a registration path for an unknown helper lookup.
         guard try isEnabled(helper, skipNotFound: explicitSetup) else { return .none }
         if try needsLoginRefresh() { return .helperAndLogin }
@@ -292,7 +295,7 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
     package func reconcile(_ work: Work, requireUnloaded: Bool = false, authorizeChanges: () throws -> Void) async throws {
         guard work != .none else { return }
         func authorize() throws {
-            try Task.checkCancellation()
+            try checkTime()
             try authorizeChanges()
         }
 
@@ -312,7 +315,7 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
         if power?.current != true {
             try authorize()
             try requireEnabled(helper)
-            try await unregisterForRefresh(helper)
+            try await unregisterForRefresh(helper, reserving: DesktopServiceRefreshBudget.helperReservation)
             try authorize()
             try registerAfterExit(helper)
             try await requireCurrentIdlePower()
@@ -321,10 +324,15 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
 
         guard refreshLogin, let login else { return }
         try authorize()
-        guard try needsLoginRefresh(), try login.prepareExit() else { return }
+        guard try needsLoginRefresh() else { return }
+        // Leave an approved agent available for explicit setup if the update
+        // budget cannot cover its exit, signed power check and registration.
+        try checkTime(reserving: DesktopServiceRefreshBudget.loginReservation)
+        guard try login.prepareExit() else { return }
+        try authorize()
         try requireEnabled(helper)
         try requireEnabled(login.service)
-        try await unregisterForRefresh(login.service)
+        try await unregisterForRefresh(login.service, reserving: DesktopServiceRefreshBudget.loginReservation)
         try authorize()
         // A newer saved opt-out may have crossed the unregister callback.
         guard try login.savedEnabled() else { return }
@@ -337,6 +345,7 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
             try registerAfterExit(login.service)
             return true
         }
+        try checkTime()
     }
 
     private func needsLoginRefresh() throws -> Bool {
@@ -348,17 +357,18 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
     }
 
     private func signedPower(requireIdle: Bool, allowUnreachable: Bool = false) async throws -> PowerStatus? {
-        try Task.checkCancellation()
+        try checkTime()
         try requireEnabled(helper)
+        try checkTime()
         let status: PowerStatus
         do { status = try await observePower() }
         catch {
-            try Task.checkCancellation()
+            try checkTime()
             try requireEnabled(helper)
             guard allowUnreachable, !(error is CancellationError) else { throw error }
             return nil
         }
-        try Task.checkCancellation()
+        try checkTime()
         try requireEnabled(helper)
         guard !status.restorationBlocked else {
             throw DesktopServiceError("Nightr still needs to restore power settings from an earlier run. Check Nightr, then retry setup.")
@@ -393,11 +403,18 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
         }
     }
 
-    private func unregisterForRefresh(_ service: Service) async throws {
+    private func checkTime(reserving nanoseconds: UInt64 = 0) throws {
         try Task.checkCancellation()
+        try budget?.check(reserving: nanoseconds)
+    }
+
+    private func unregisterForRefresh(_ service: Service, reserving nanoseconds: UInt64) async throws {
+        // This is an admission check at the last reversible point. After a
+        // confirmed exit, only the remaining deadline applies to registration.
+        try checkTime(reserving: nanoseconds)
         do { try await unregister(service) }
         catch {
-            try Task.checkCancellation()
+            try checkTime()
             // Even job-not-found can mean somebody else removed it. Only our
             // successful exit callback can authorize restarting this service.
             throw DesktopRegistrationReceipt.failure(service, operation: "refresh", detail: error.localizedDescription)
@@ -413,15 +430,16 @@ package struct DesktopServiceRefreshBusyError: LocalizedError, Sendable {
 
     private func registerAfterExit(_ service: Service) throws {
         try requireAbsent(service)
-        try Task.checkCancellation()
+        try checkTime()
         do { try service.register() }
         catch {
             // A failed call can still publish registration or request approval.
             // Leave that result for observation by the next explicit operation.
             throw DesktopRegistrationReceipt.failure(service, operation: "refresh", detail: error.localizedDescription)
         }
-        try Task.checkCancellation()
+        try checkTime()
         try requireEnabled(service)
+        try checkTime()
         try service.recordNewRegistration()
     }
 }

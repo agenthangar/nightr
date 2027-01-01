@@ -208,8 +208,11 @@ import NightrPowerProtocol
             if let message = response.error { throw IPCError.invalid(message) }
             guard response.status != nil else { throw IPCError.invalid("Controller returned no settings status.") }
             feedback.complete(.applySettings, response)
-        } catch is ControllerUnavailableError {
-            // Durable settings are sufficient when no owner exists.
+        } catch let error as ControllerUnavailableError {
+            // An absent owner cannot acknowledge a saved opt-out before a
+            // potentially active login agent is removed. Ordinary settings keep
+            // their existing durable-save behavior.
+            if commit.loginRemovalPending { throw error }
         }
     }
     func prepareHelperAfterHandoff(openApplication: Bool, launchedAtLogin: Bool) async -> Bool {

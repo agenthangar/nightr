@@ -1,4 +1,5 @@
 #if os(macOS)
+import Foundation
 import NightrCore
 import NightrController
 import NightrPlatform
@@ -26,6 +27,7 @@ extension DiscoveryPermission: SetupLocationProvider {}
     @State private var login = SettingsStore.GuidedLoginChoice(enabled: false)
     @State private var choices = SetupChoices()
     @State private var loaded = false
+    @State private var deliveredLoginRemovalID: UUID?
     @State private var working = false
     @State private var notice = ""
     @State private var authorization = UNAuthorizationStatus.notDetermined
@@ -132,11 +134,18 @@ extension DiscoveryPermission: SetupLocationProvider {}
             }
         }
     }
+    private var loginBinding: Binding<Bool> {
+        Binding(get: { login.enabled }, set: {
+            login.enabled = $0
+            deliveredLoginRemovalID = nil
+            notice = ""
+        })
+    }
     @ViewBuilder private var controls: some View {
         switch step {
         case .features:
             VStack(alignment: .leading, spacing: 10) {
-                Toggle(isOn: $login.enabled) { Text("Open Nightr at login"); Text("Show Nightr in the menu bar when you sign in.") }
+                Toggle(isOn: loginBinding) { Text("Open Nightr at login"); Text("Show Nightr in the menu bar when you sign in.") }
                 Toggle(isOn: $choices.alerts) { Text("Hotspot notifications"); Text("Get updates about hotspot recovery.") }
                 Toggle(isOn: $choices.nearby) { Text("Nearby Wi-Fi networks"); Text("Find a backup hotspot by name.") }
                 if login.enabled && DesktopSetup.loginPending {
@@ -174,25 +183,49 @@ extension DiscoveryPermission: SetupLocationProvider {}
     private func move(_ offset: Int) {
         if step == .location { location.leaveStep() }
         notice = ""
+        deliveredLoginRemovalID = nil
         step = steps[index + offset]
     }
     private func applyLogin() async {
         guard !working else { return }
         working = true
         defer { working = false }
+        // A second Continue still delivers the receipt. Only a repeated
+        // same-receipt removal warning may advance; config and controller
+        // failures continue to block it.
+        var savedCommit: SettingsStore.Commit?
         do {
             let result = try DesktopSetup.prepareGuidedLogin(&login, in: model.store)
             if let saved = result.commit {
+                savedCommit = saved
                 try await DesktopSetup.finishSettingsDelivery(saved, in: model.store, apply: model.applySettingsForSave)
                 login.didDeliver(saved)
             }
+            deliveredLoginRemovalID = nil
             let current = try? model.store.loadForEditing().settings.launchAtLogin
             if result.approvalPending, current == true { notice = DesktopSetup.approvalGuidance }
             else {
                 if let current { login = .init(enabled: current) }
                 move(1)
             }
-        } catch { notice = error.localizedDescription }
+        } catch let pending as SettingsStore.LoginRemovalPendingError {
+            guard let savedCommit, !login.enabled, model.store.canFinishSaveWithPendingRemoval(savedCommit, error: pending) else {
+                deliveredLoginRemovalID = nil
+                notice = pending.localizedDescription
+                return
+            }
+            login.didDeliver(savedCommit)
+            if deliveredLoginRemovalID == pending.commitID {
+                move(1)
+            } else {
+                deliveredLoginRemovalID = pending.commitID
+                notice = "Settings saved; login removal incomplete. " + pending.localizedDescription +
+                    " You can continue setup and retry removal in Settings."
+            }
+        } catch {
+            deliveredLoginRemovalID = nil
+            notice = error.localizedDescription
+        }
     }
 }
 

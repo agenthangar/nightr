@@ -11,7 +11,22 @@ import NightrPowerProtocol
     private typealias Refresh = DesktopServiceRefresh<MacDesktopService>
 
     static func run(includeLogin: Bool) async throws {
+        guard DesktopSetupInvocation(arguments: CommandLine.arguments) != nil else {
+            throw DesktopServiceError("Run nightr setup in Terminal to refresh services outside an update.")
+        }
+        try await run(includeLogin: includeLogin, budget: nil, confirmUnloaded: DesktopSetup.confirmUnloadedHelper)
+    }
+
+    static func runInstalled(budget: DesktopServiceRefreshBudget) async throws {
+        try await run(includeLogin: true, budget: budget, confirmUnloaded: nil)
         try Task.checkCancellation()
+        try budget.check()
+    }
+
+    private static func run(includeLogin: Bool, budget: DesktopServiceRefreshBudget?,
+                            confirmUnloaded: (@MainActor () throws -> Void)?) async throws {
+        try Task.checkCancellation()
+        try budget?.check()
         guard let team = DesktopSetup.canonicalTeam() else {
             throw DesktopServiceError("Run Nightr setup from the signed installation in Applications.")
         }
@@ -28,10 +43,9 @@ import NightrPowerProtocol
                 try settings.withLoginRefreshSettings { _ = try register() }
             })
         } : nil
-        let setup = DesktopSetupInvocation(arguments: CommandLine.arguments)
         let refresh = Refresh(helper: DesktopSetup.helperService(), login: login,
                               observePower: { try await signedPower(team: team) },
-                              confirmUnloaded: setup == nil ? nil : DesktopSetup.confirmUnloadedHelper,
+                              confirmUnloaded: confirmUnloaded, budget: budget,
                               unregister: ServiceRemoval.unregister)
         let work = try await refresh.preflight()
         guard work != .none else { return }

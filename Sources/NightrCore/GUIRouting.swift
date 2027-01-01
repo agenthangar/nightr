@@ -31,6 +31,14 @@ package enum DesktopServiceRefreshInvocation: Equatable {
         guard options.contains(where: { $0 == flag || $0.hasPrefix(flag + "=") }) else { return nil }
         self = options.elementsEqual(Self.arguments) ? .refresh : .invalid
     }
+
+    package func budget(environment: [String: String],
+                        now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) throws -> DesktopServiceRefreshBudget {
+        guard self == .refresh, let budget = DesktopServiceRefreshBudget(
+            environmentValue: environment[DesktopServiceRefreshBudget.environmentKey], now: now
+        ) else { throw DesktopServiceError("Invalid or expired Nightr service refresh invocation. Run nightr setup in Terminal.") }
+        return budget
+    }
 }
 
 /// Setup is an explicit process invocation, never a distributed Settings route.
