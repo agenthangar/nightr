@@ -38,13 +38,17 @@ final class PresentationTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nightr-presentations-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         try NativePresentationRenderer.run(output: directory)
-        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        for appearance in ["light", "dark"] {
-            for state in ["generating", "idle"] {
-                XCTAssertTrue(files.contains("model-\(state)-\(appearance).png"))
-            }
-        }
-        XCTAssertEqual(files.filter { $0.hasSuffix(".png") }.count, 32)
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".png") }
+        let states = ["settings-general", "settings-protection", "settings-connectivity", "settings-advanced",
+                      "settings-protection-bottom", "settings-connectivity-bottom", "settings-advanced-bottom",
+                       "settings-force-recovery", "settings-acquire-timeout", "settings-login-removal",
+                       "model-generating", "model-idle", "popover-off", "popover-on",
+                      "popover-paused", "popover-recovering", "popover-ownership", "popover-crash-limit",
+                       "popover-login-opt-out", "popover-acquire-timeout", "popover-error", "popover-checking", "popover-approval",
+                      "popover-helper-failed", "popover-helper-missing", "popover-helper-blocked",
+                      "popover-helper-unreachable", "popover-helper-outdated", "guided-helper-approval", "guided-helper-ready",
+                      "guided-helper-outdated", "guided-helper-unreachable"]
+        XCTAssertEqual(Set(files), Set(states.flatMap { ["\($0)-light.png", "\($0)-dark.png"] }))
     }
     #endif
 }

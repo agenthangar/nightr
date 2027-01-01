@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import plistlib
+import re
 import tempfile
 import nightr_install
 
@@ -19,6 +20,25 @@ def verify_location_access(app):
         entitlements = plistlib.loads(xml.encode()) if xml.strip() else {}
         if entitlements.get("com.apple.security.personal-information.location") is not True:
             raise ValueError(f"{app}: {arch} app signature lacks the Location entitlement")
+
+
+def verify_service_build(app):
+    contents = app / "Contents"
+    generation = plistlib.loads((contents / "Info.plist").read_bytes()).get("NightrServiceBuild")
+    if not isinstance(generation, str) or not re.fullmatch(r"nightr-v2-[0-9a-f]{32}", generation):
+        raise ValueError(f"{app}: missing release service build")
+    for directory, label in (("LaunchAgents", "ai.nightr.agent"), ("LaunchDaemons", "ai.nightr.powerhelper")):
+        job = plistlib.loads((contents / "Library" / directory / (label + ".plist")).read_bytes())
+        if job.get("Label") != label or job.get("EnvironmentVariables", {}).get("NIGHTR_SERVICE_BUILD") != generation:
+            raise ValueError(f"{app}: {label} registration build mismatch")
+    with tempfile.TemporaryDirectory(prefix="nightr-build-check-") as scratch:
+        for name in ("NightrApp", "nightr-native", "nightr-powerhelper"):
+            for arch in ("arm64", "x86_64"):
+                thin = Path(scratch) / (name + "-" + arch)
+                nightr_install.run(["/usr/bin/lipo", contents / "MacOS" / name, "-thin", arch, "-output", thin])
+                if generation.encode() not in thin.read_bytes():
+                    raise ValueError(f"{app}: {name} {arch} service build mismatch")
+    return generation
 
 
 def main():
@@ -44,6 +64,8 @@ def main():
                 nightr_install.verify_app(payload_app, args.team_id, args.version)
                 verify_location_access(app)
                 verify_location_access(payload_app)
+                if verify_service_build(app) != verify_service_build(payload_app):
+                    raise ValueError("The two signed copies have different service builds")
             guard = expanded / "Payload/Library/PrivilegedHelperTools/ai.nightr.installguard"
             script_guard = expanded / "Scripts/ai.nightr.installguard"
             requirement = f'anchor apple generic and identifier "ai.nightr.installguard" and certificate leaf[subject.OU] = "{args.team_id}"'

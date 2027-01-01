@@ -6,16 +6,33 @@ import NightrMCP
 /// The production seam is explicit so protocol and adapter tests need no OS mutations.
 public struct MCPControllerOperations: Sendable {
     public var request: @Sendable (ControllerRequest) throws -> ControllerResponse
-    public var settings: @Sendable () throws -> Settings
+    public var startIntent: @Sendable () throws -> ControllerStartIntent
+    public var settings: @Sendable () throws -> Settings {
+        didSet { settingsStore = nil }
+    }
+    private var settingsStore: SettingsStore?
     public var stop: @Sendable () async throws -> ControllerStatus?
     public var launchController: @Sendable () async throws -> Void
     public var setupStatus: @Sendable () async -> MCPToolResult
     public init(request: @escaping @Sendable (ControllerRequest) throws -> ControllerResponse = { try ControllerClient().request($0) },
-                settings: @escaping @Sendable () throws -> Settings = { try SettingsStore().load() },
+                startIntent: @escaping @Sendable () throws -> ControllerStartIntent = { try ControllerClient().startIntent() },
+                settings: (@Sendable () throws -> Settings)? = nil,
+                settingsStore: SettingsStore = SettingsStore(),
                 stop: @escaping @Sendable () async throws -> ControllerStatus? = { try await StopRecovery.stop() },
                 launchController: @escaping @Sendable () async throws -> Void,
                 setupStatus: @escaping @Sendable () async -> MCPToolResult) {
-        self.request = request; self.settings = settings; self.stop = stop; self.launchController = launchController; self.setupStatus = setupStatus
+        self.request = request; self.startIntent = startIntent; self.stop = stop
+        self.settings = settings ?? { try settingsStore.load() }
+        self.settingsStore = settings == nil ? settingsStore : nil
+        self.launchController = launchController; self.setupStatus = setupStatus
+    }
+
+    fileprivate func startConfiguration() throws -> (settings: Settings, configSource: Data?) {
+        // A settings-only injection has no file source. Production and
+        // socket fixtures use the store and stamp the same file they read.
+        guard let settingsStore else { return (try settings(), nil) }
+        let saved = try settingsStore.loadForStart()
+        return (saved.settings, saved.configSource)
     }
 }
 public actor MCPControllerBackend: MCPBackend {
@@ -52,8 +69,11 @@ public actor MCPControllerBackend: MCPBackend {
         }
     }
     private func start() async -> MCPToolResult {
-        let settings: Settings
-        do { settings = try operations.settings(); try settings.validate() }
+        let intent: ControllerStartIntent
+        do { intent = try operations.startIntent() }
+        catch { return readFailed }
+        let saved: (settings: Settings, configSource: Data?)
+        do { saved = try operations.startConfiguration(); try saved.settings.validate() }
         catch { return .failure("invalid_saved_config", "Saved preferences could not be read or validated.", remediation: "Review nightr config before explicitly starting again.") }
         do {
             do { _ = try checkedStatus(operations.request(.init(command: .status))) }
@@ -66,7 +86,20 @@ public actor MCPControllerBackend: MCPBackend {
         guard !Task.isCancelled else { return cancelled }
         do {
             // Exactly one mutation dispatch. Lost replies are never replayed.
-            let response = try operations.request(.init(command: .start, settings: settings))
+            let response = try operations.request(.init(command: .start, settings: saved.settings, startIntent: intent,
+                                                        runOptions: [], configSource: saved.configSource))
+            if response.error == ControllerClient.guardedReceiverRequired {
+                return .failure("controller_incompatible", ControllerClient.guardedReceiverRequired,
+                                remediation: "Status and Stop remain available. Inspect nightr_status before choosing Start again.")
+            }
+            if response.error == IPCError.configSourceMismatchMessage {
+                return .failure("config_source_mismatch", IPCError.configSourceMismatchMessage,
+                                remediation: "Inspect nightr_status before starting again. Stop remains available.")
+            }
+            if response.status?.controllerRestartRequired == true {
+                return .failure("controller_restart_required", "The helper did not confirm protection. Power restoration is unconfirmed.",
+                                remediation: "Run nightr stop and wait for the controller to exit. Only start again with explicit user intent.")
+            }
             if response.error != nil { return .failure("start_rejected", "Start was rejected or protection could not be confirmed.", remediation: "Inspect nightr_status for safety/setup state and conflicting active policy. Never assume a hold from enabled intent.") }
             return try statusResult(response, summary: "Start processed. Observed holding and safety state are reported separately from enabled intent.")
         } catch { return uncertain }

@@ -1,13 +1,12 @@
 import Foundation
 import NightrCore
 import NightrController
+import NightrTerminalProcess
 import NightrMCP
 import NightrMCPController
 #if os(macOS)
 import Security
 import NightrPowerClient
-#endif
-#if os(macOS)
 import NightrPlatform
 import AppKit
 import Darwin
@@ -28,6 +27,8 @@ import Glibc
            nightr setup [--check|--cli-only|--direct-updates]
            nightr config [--show|--edit]
            nightr update [--check]
+           nightr reinstall
+           nightr uninstall
 
     Without a command, Nightr runs in the foreground; Ctrl-C stops protection.
     start runs the shared background controller. status never starts it.
@@ -35,6 +36,8 @@ import Glibc
     inference reports producer metadata until Ctrl-C; renews every 5s, expires within 15s.
     It requires enabled local inference and a running controller; it never starts protection.
     config changes defaults for the next run; app Settings apply at a loop boundary.
+    reinstall repairs the installed version with the current package owner.
+    uninstall removes Nightr and its services, keeping preferences and saved hotspot credentials.
 
     Protection: --checks all|agent|internet|none, --require all|none|N
                 --forever, --agent/--no-agent, --internet/--no-internet
@@ -94,15 +97,20 @@ import Glibc
                 try printResponse(ControllerResponse(status: status))
             } else { print("Nightr Off | stopped") }
         case "start", "foreground":
-            let settings = try CLIOptions.applying(args, to: SettingsStore().load())
 #if os(macOS)
+            let intent = try ControllerClient().startIntent()
+            let saved = try SettingsStore().loadForStart()
+            let settings = try CLIOptions.applying(args, to: saved.settings)
+            let start = ControllerRequest(command: .start, settings: settings, startIntent: intent,
+                                          runOptions: args, configSource: saved.configSource)
             if command == "start" {
-                try await ensureController()
-                try printResponse(ControllerClient().request(ControllerRequest(command: .start, settings: settings)))
+                try await ControllerStartup.ensure(afterUpdate: false) { try launchApp(arguments: $0) }
+                try printResponse(ControllerClient().request(start))
             } else {
-                try await foreground(settings: settings)
+                try await foreground(start: start)
             }
 #else
+            _ = try CLIOptions.applying(args, to: SettingsStore().load())
             throw IPCError.invalid("monitoring is available on macOS 13 or later")
 #endif
         case "config":
@@ -117,9 +125,10 @@ import Glibc
             guard args.isEmpty || args == ["--check"] || args == ["--cli-only"] || args == ["--direct-updates"] else { throw SettingsError.invalid("usage: nightr setup [--check|--cli-only|--direct-updates]") }
 #if os(macOS)
             if args == ["--check"] {
-                let sample = await MacControllerPlatform().sample()
-                print(sample.setupReady ? "Nightr setup is ready." : "Nightr setup needs attention. Run `nightr setup` to authorize the power helper.")
-                if !sample.setupReady { exit(1) }
+                let readiness = await ManagedHelperReadiness.checkInstalled()
+                let check = readiness.setupCheck
+                print(check.message)
+                if check.exitStatus != 0 { exit(check.exitStatus) }
             } else if args == ["--direct-updates"] { try bundledPython(script: "nightr_install.py", args: ["adopt-direct"]) }
             else if args == ["--cli-only"] { try launchApp(arguments: DesktopSetupInvocation.helperOnlyArguments, wait: true) }
             else { try launchApp(arguments: DesktopSetupInvocation.desktopArguments, wait: true) }
@@ -138,6 +147,16 @@ import Glibc
         case "update":
             guard args.isEmpty || args == ["--check"] else { throw SettingsError.invalid("usage: nightr update [--check]") }
             try bundledPython(script: "nightr_install.py", args: args.isEmpty ? ["update"] : ["check"])
+        case "reinstall", "uninstall":
+            guard args.isEmpty else { throw SettingsError.invalid("usage: nightr \(command)") }
+#if os(macOS)
+            guard contents.path == installedApp.appendingPathComponent("Contents").path else {
+                throw IPCError.invalid("Run \(command) from the installed Nightr package.")
+            }
+            try bundledPython(script: "nightr_install.py", args: [command], isolated: true)
+#else
+            throw IPCError.invalid("package commands require macOS")
+#endif
         case "package":
             guard args.count == 1 else { throw IPCError.invalid("invalid internal package request") }
             switch args[0] {
@@ -145,12 +164,31 @@ import Glibc
                 do {
                     let response = try ControllerClient().request(ControllerRequest(command: .prepareUpdate))
                     if let error = response.error { throw IPCError.invalid(error) }
-                } catch { try OfflineController.assertQuiescent() }
-                // Acquiring the same lock proves controller effects and ownership are quiescent.
-                let lock = try RuntimeOwnership(directory: NightrPaths.runtime, globalLockDirectory: nil); withExtendedLifetime(lock) {}
+                    guard response.status != nil else { throw IPCError.invalid("controller returned no status") }
+                    try OfflineController.assertQuiescent(requireJournal: true)
+                } catch is ControllerUnavailableError {
+                    // Only a never-started controller may have no journal.
+                    try OfflineController.assertQuiescent()
+                }
+            case "check-update-recovery":
+                try await OfflineController.confirmUpdateShutdown()
+#if os(macOS)
+            case "close-for-removal", "unregister-services":
+                guard contents.path == installedApp.appendingPathComponent("Contents").path else {
+                    throw IPCError.invalid("Run removal from the installed Nightr package.")
+                }
+                if args[0] == "close-for-removal" {
+                    try OfflineController.withStoppedController {}
+                    try await closeDesktopApps(installedApplications())
+                } else {
+                    try OfflineController.withStoppedController {
+                        try launchApp(arguments: ["--unregister-services"], wait: true)
+                    }
+                }
+#endif
             case "finish-update":
 #if os(macOS)
-                try await ensureController()
+                try await finishUpdate()
 #else
                 throw IPCError.invalid("macOS required")
 #endif
@@ -214,38 +252,116 @@ import Glibc
         guard FileManager.default.isExecutableFile(atPath: python.path), FileManager.default.fileExists(atPath: source.path) else {
             throw IPCError.invalid("bundled runtime is missing; repair the canonical Nightr installation")
         }
-        let process = Process(); process.executableURL = python; process.arguments = (isolated ? ["-I"] : []) + [source.path] + args
-        try process.run(); process.waitUntilExit()
-        if process.terminationStatus != 0 { exit(process.terminationStatus) }
+        // Foundation Process creates a separate process group on macOS. A
+        // password prompt in that group can be suspended on its first TTY read.
+        let arguments = [python.path] + (isolated ? ["-I"] : []) + [source.path] + args
+        var argv = arguments.map { strdup($0) }
+        defer { for pointer in argv { free(pointer) } }
+        guard argv.allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
+        argv.append(nil)
+        if script == "nosleep_config.py" {
+            let error = nightr_exec_in_terminal(&argv)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+        }
+        var status: Int32 = 0
+        // Allow the installer's own bounded downloads, authorization, rollback
+        // and cleanup to finish before the outer watchdog intervenes.
+        let error = nightr_run_in_terminal(&argv, 3600, 120, &status)
+        guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+        if status != 0 { exit(status) }
     }
 #if os(macOS)
+    static let installedApp = URL(fileURLWithPath: "/Applications/Nightr.app", isDirectory: true)
+
+    @MainActor static func installedApplications() -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "ai.nightr.app").filter {
+            $0.bundleURL?.path == installedApp.path && $0.executableURL?.lastPathComponent == "NightrApp"
+        }
+    }
+    @MainActor static func closeDesktopApps(_ old: [NSRunningApplication]) async throws {
+        for application in old where !application.isTerminated { _ = application.terminate() }
+        for _ in 0..<50 {
+            if old.allSatisfy(\.isTerminated) { return }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard old.allSatisfy(\.isTerminated) else {
+            throw IPCError.invalid("Nightr is still running. Quit the menu bar app and retry.")
+        }
+    }
+    // 0.1.5 calls the new finish-update from its still-running, isolated
+    // desktop installer. Its code on disk has already been replaced. Match
+    // only the immediate parent's exact invocation, never a cached download,
+    // the presence of a terminal, or an unrelated open Settings window.
+    private static func settingsInstallerParent() -> Bool {
+        let parent = getppid()
+        guard parent > 1, getuid() != 0, getuid() == geteuid(),
+              contents.path == installedApp.appendingPathComponent("Contents").path,
+              let output = try? BoundedProcess().run(executable: URL(fileURLWithPath: "/bin/ps"),
+                  arguments: ["-ww", "-p", String(parent), "-o", "args="], timeout: 1),
+              getppid() == parent else { return false }
+        let invocation = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .newlines)
+        return ["arm64", "x86_64"].contains { arch in
+            invocation == "\(resources.path)/runtime/\(arch)/bin/python3 -I \(resources.path)/libexec/nightr_install.py desktop-update"
+        }
+    }
+    @MainActor private static func finishUpdate() async throws {
+        let desktop = settingsInstallerParent()
+        let previous = desktop ? installedApplications() : []
+        // Also reached from the 0.1.5 installer, after package locks have
+        // been released. Never turn failed maintenance into an early return:
+        // the owner must still commit Stop or a durable managed refusal.
+        // Only a new coordinator advertises the extended handoff budget.
+        // Leave the old 30s caller time to start and check its replacement.
+        let extended = ProcessInfo.processInfo.environment["NIGHTR_FINISH_UPDATE_SECONDS"] == "90"
+        if contents.path == installedApp.appendingPathComponent("Contents").path,
+           !(await InstalledServiceRefresh.attempt(appExecutable: contents.appendingPathComponent("MacOS/NightrApp"),
+                                                   timeout: extended ? 28 : 8)) {
+            FileHandle.standardError.write(Data("Nightr could not refresh background services. Check setup after the update.\n".utf8))
+        }
+        try await ControllerStartup.ensure(afterUpdate: true, recoverDesktop: desktop ? {
+            try await recoverDesktop(previous)
+        } : nil) { arguments in
+            try launchApp(arguments: arguments)
+        }
+    }
+    @MainActor private static func recoverDesktop(_ previous: [NSRunningApplication]) async throws {
+        // Only instances captured before the new controller launched can
+        // be stale. Do not close a replacement that won the owner lock.
+        do {
+            let ownership = try RuntimeOwnership(directory: NightrPaths.runtime)
+            defer { withExtendedLifetime(ownership) {} }
+            try await closeDesktopApps(previous)
+        } catch is RuntimeOwnershipBusyError {
+            // The winner may itself be in `previous`. Open an attached window
+            // without terminating any process while that owner is live.
+            guard ControllerStartup.canRecoverLiveDesktop(ControllerClient()) else {
+                throw IPCError.invalid("Nightr is changing controllers. Open the updated app to finish setup.")
+            }
+        }
+        _ = try await openUpdatedDesktop()
+    }
+    @MainActor private static func openUpdatedDesktop() async throws -> NSRunningApplication {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.arguments = GUILaunchConfiguration.setupHelperAfterUpdateArguments
+        configuration.activates = false
+        configuration.createsNewApplicationInstance = true
+        configuration.allowsRunningApplicationSubstitution = false
+        return try await NSWorkspace.shared.openApplication(at: installedApp, configuration: configuration)
+    }
     @MainActor static func installDesktopUpdate() async throws {
-        let app = URL(fileURLWithPath: "/Applications/Nightr.app", isDirectory: true)
+        let app = installedApp
         let info = app.appendingPathComponent("Contents/Info.plist")
         guard contents.path == app.appendingPathComponent("Contents").path,
               isatty(STDIN_FILENO) == 1, let previous = AppBundleVersion.read(infoPlist: info) else {
             throw IPCError.invalid("Open the installed Nightr app to update from Settings.")
         }
-        let old = NSRunningApplication.runningApplications(withBundleIdentifier: "ai.nightr.app").filter {
-            $0.bundleURL?.path == app.path && $0.executableURL?.lastPathComponent == "NightrApp"
-        }
+        let old = installedApplications()
         try bundledPython(script: "nightr_install.py", args: ["desktop-update"], isolated: true)
         guard let installed = AppBundleVersion.read(infoPlist: info), installed != previous else {
             throw IPCError.invalid("Couldn’t confirm the new installed version. Open Nightr from Applications.")
         }
-        for application in old where !application.isTerminated { _ = application.terminate() }
-        for _ in 0..<50 {
-            if old.allSatisfy(\.isTerminated) { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        guard old.allSatisfy(\.isTerminated) else {
-            throw IPCError.invalid("Update installed. Quit and reopen Nightr from Applications.")
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.createsNewApplicationInstance = true
-        configuration.allowsRunningApplicationSubstitution = false
-        let opened = try await NSWorkspace.shared.openApplication(at: app, configuration: configuration)
+        try await closeDesktopApps(old)
+        let opened = try await openUpdatedDesktop()
         let controller = try ControllerClient().request(.init(command: .status))
         guard !opened.isTerminated, opened.bundleURL?.path == app.path, controller.error == nil, controller.status != nil else {
             throw IPCError.invalid("Update installed. Open Nightr from Applications to check protection.")
@@ -299,16 +415,7 @@ import Glibc
             }
         }
     }
-    static func ensureController() async throws {
-        if (try? ControllerClient().request(ControllerRequest(command: .status))) != nil { return }
-        try launchApp(arguments: ["--controller-only"])
-        for _ in 0..<50 {
-            if (try? ControllerClient().request(ControllerRequest(command: .status))) != nil { return }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        throw IPCError.invalid("controller did not become ready; open Nightr and run setup")
-    }
-    static func foreground(settings: Settings) async throws {
+    static func foreground(start: ControllerRequest) async throws {
         // Capture termination before acquiring ownership or sending Start. The stream
         // buffers an early signal until setup reaches its cleanup path.
         let stopSignal = ForegroundStopSignal()
@@ -342,20 +449,18 @@ import Glibc
                     if !stopSignal.requested {
                         let owner = try ControllerService(platform: MacControllerPlatform())
                         service = owner
-                        try await owner.start()
+                        events = await MainActor.run { MacSystemEvents { owner.receiveSystemEvent($0) } }
+                        try await owner.start(foregroundStop: stopSignal)
                     }
                 }
             }
             if let response = try stopSignal.startIfPending({
-                try ControllerClient().request(.init(command: .start, settings: settings))
+                try ControllerClient().request(start)
             }) {
                 if let error = response.error { throw IPCError.invalid(error) }
                 guard response.status != nil else { throw IPCError.invalid("controller returned no status") }
                 if let output = initialOutput.render(ForegroundStatus.snapshot(response, includeMetrics: initialOutput.interactive)) {
                     FileHandle.standardOutput.write(Data(output.utf8))
-                }
-                if let service {
-                    events = await MainActor.run { MacSystemEvents { event in Task { await service.send(event) } } }
                 }
                 if !initialOutput.interactive { print("Ctrl-C stops protection.") }
                 let output = initialOutput
@@ -441,21 +546,12 @@ import Glibc
 enum MCPProduction {
     static func setupStatus() async -> MCPToolResult {
 #if os(macOS)
-        guard let team = signedTeam(), let client = try? SignedPowerClient(teamID: team) else { return setupUnknown }
-        defer { client.invalidate() }
-        // status is bounded by SignedPowerClient. No sample(), activity collection,
-        // display actions, authorization, helper installation or power lease.
-        let reply = try? await withCheckedThrowingContinuation { continuation in client.status { continuation.resume(with: $0) } }
-        guard let reply else { return setupUnknown }
-        return .init(reply.restorationBlocked ? "Power helper restoration needs attention." : "Signed power helper is ready. No protection was started.",
-                     data: ["scope": .string("shared_per_user"), "helperReadiness": .string(reply.restorationBlocked ? "needs_attention" : "ready"),
-                            "restorationBlocked": .bool(reply.restorationBlocked), "guidance": .string("Use nightr setup for explicit machine setup and authorization.")])
+        let readiness = await ManagedHelperReadiness.checkInstalled()
+        return MCPProjection.helperSetup(registrationEnabled: readiness.registrationEnabled,
+                                         restorationBlocked: readiness.restorationBlocked)
 #else
         return .init("Nightr protection requires macOS 13 or later.", data: ["scope": .string("shared_per_user"), "helperReadiness": .string("unsupported"), "guidance": .string("Use Nightr on a supported Mac. No setup or protection was started.")])
 #endif
-    }
-    private static var setupUnknown: MCPToolResult {
-        .init("Signed power helper readiness is unknown. No setup or protection was started.", data: ["scope": .string("shared_per_user"), "helperReadiness": .string("unknown"), "guidance": .string("Nightr requires macOS 13 or later and a signed canonical installation. Run nightr setup explicitly to repair readiness.")])
     }
     static func launchController() async throws {
 #if os(macOS)
@@ -467,7 +563,7 @@ enum MCPProduction {
             guard lstat(path.path, &info) == 0, info.st_uid == 0, info.st_mode & 0o022 == 0,
                   info.st_mode & S_IFMT != S_IFLNK else { throw IPCError.invalid("unsafe canonical controller path") }
         }
-        let team = signedTeam()
+        let team = MacControllerPlatform.signedTeam()
         guard let team else { throw IPCError.invalid("signed canonical controller required") }
         var code: SecStaticCode?
         let expression = try SigningPolicy.requirement(teamID: team, identifiers: ["ai.nightr.app"])
@@ -476,38 +572,13 @@ enum MCPProduction {
               SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
               SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), requirement) == errSecSuccess,
               FileManager.default.isExecutableFile(atPath: binary.path) else { throw IPCError.invalid("canonical controller signature is invalid") }
-        let process = Process(); process.executableURL = binary; process.arguments = ["--controller-only"]
-        process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-        try process.run()
-        for _ in 0..<50 {
-            try Task.checkCancellation()
-            do {
-                let response = try ControllerClient().request(.init(command: .status))
-                guard response.error == nil, response.status != nil else { throw IPCError.invalid("controller status unavailable") }
-                return
-            } catch is ControllerUnavailableError { /* Only absence permits waiting. */ }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        try await ControllerStartup.ensure(afterUpdate: false) { arguments in
+            let process = Process(); process.executableURL = binary; process.arguments = arguments
+            process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+            try process.run()
         }
-        throw IPCError.invalid("controller did not become ready")
 #else
         throw IPCError.invalid("monitoring requires macOS 13 or later")
 #endif
     }
-#if os(macOS)
-    private static func signedTeam() -> String? {
-        var code: SecCode?, staticCode: SecStaticCode?, info: CFDictionary?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
-              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let values = info as? [String: Any],
-              let identifier = values[kSecCodeInfoIdentifier as String] as? String,
-              ["ai.nightr.controller", "ai.nightr.app"].contains(identifier),
-              let team = values[kSecCodeInfoTeamIdentifier as String] as? String,
-              let expression = try? SigningPolicy.requirement(teamID: team, identifiers: [identifier]) else { return nil }
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
-              SecCodeCheckValidity(code, [], requirement) == errSecSuccess else { return nil }
-        return team
-    }
-#endif
 }

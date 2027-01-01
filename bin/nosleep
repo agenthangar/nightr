@@ -13,7 +13,11 @@ def installed_native():
         return None
     app = Path("/Applications/Nightr.app")
     binary = app / "Contents/MacOS/nightr-native"
-    if not app.exists() and Path("/Library/Application Support/Nightr/update.lock").exists():
+    # Completed removal retains the machine lock inodes for waiting installers.
+    state = Path("/Library/Application Support/Nightr")
+    pending = (state / "install-transaction.json", state / "uninstall-transaction.json",
+               Path("/Library/PrivilegedHelperTools/ai.nightr.installguard"))
+    if not app.exists() and any(os.path.lexists(path) for path in pending):
         raise RuntimeError("Nightr installation is being updated or needs repair; retry after setup")
     seen_app = False
     try:

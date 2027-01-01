@@ -4,7 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-pid_t nightr_test_spawn_lock_owner(int lock_fd, int ready_write_fd, int release_read_fd) {
+pid_t nightr_test_spawn_lock_owner(int lock_fd, int ready_write_fd, int release_read_fd, int release_write_fd) {
     pid_t child = fork();
     if (child != 0) {
         return child;
@@ -12,6 +12,7 @@ pid_t nightr_test_spawn_lock_owner(int lock_fd, int ready_write_fd, int release_
 
     /* XCTest may have other threads. Stay entirely in async-signal-safe POSIX
      * calls after fork, and never return into the Swift runtime in the child. */
+    close(release_write_fd);
     struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
     int acquired;
     do {

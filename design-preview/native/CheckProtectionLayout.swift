@@ -36,12 +36,11 @@ print("Settings opens on General, honors explicit routes and retains the pending
 
 // Sample ink inside the word and in the checkmark immediately preceding it.
 // Keeping the two regions separate catches an icon-only foreground style.
-func checkStatusInk(in bitmap: NSBitmapImageRep, viewWidth: CGFloat, label: String, confirmed: Bool) throws {
-    let recognition = VNRecognizeTextRequest()
-    try VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([recognition])
+func checkStatusInk(in bitmap: NSBitmapImageRep, text: [VNRecognizedTextObservation], viewWidth: CGFloat,
+                    label: String, confirmed: Bool) throws {
     let width = CGFloat(bitmap.pixelsWide), height = CGFloat(bitmap.pixelsHigh)
     let scale = width / viewWidth
-    for observation in recognition.results ?? [] {
+    for observation in text {
         guard let candidate = observation.topCandidates(1).first,
               let range = candidate.string.range(of: label),
               let bounds = try candidate.boundingBox(for: range)?.boundingBox else { continue }
@@ -77,14 +76,32 @@ for appearance in [NSAppearance.Name.aqua, .darkAqua] {
         view.layoutSubtreeIfNeeded()
         let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
         view.cacheDisplay(in: view.bounds, to: bitmap)
-        try checkStatusInk(in: bitmap, viewWidth: view.bounds.width, label: "Connected", confirmed: true)
-        try checkStatusInk(in: bitmap, viewWidth: view.bounds.width, label: mode, confirmed: mode == "Automatic")
+        let recognition = VNRecognizeTextRequest()
+        recognition.recognitionLanguages = ["en-US"]
+        try VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([recognition])
+        let text = recognition.results ?? []
+        try checkStatusInk(in: bitmap, text: text, viewWidth: view.bounds.width, label: "Connected", confirmed: true)
+        if mode == "Unknown" {
+            // When macOS cannot report a preference, show only the Settings link.
+            let labels = text.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
+            precondition(labels.contains("open wi-fi settings") && !labels.contains("unknown") && !labels.contains("not checked"), labels)
+        } else {
+            try checkStatusInk(in: bitmap, text: text, viewWidth: view.bounds.width, label: mode, confirmed: mode == "Automatic")
+        }
     }
 }
 print("Connectivity status icons and labels passed in both appearances.")
 
-// Locate the row by its label so changes in height or spacing don't invalidate the check.
-func verify(_ view: NSView, forced: Bool) throws {
+let conditions = [
+    ("When an agent is active", "agent"),
+    ("When internet is available", "internet"),
+    ("When a local model is generating", "local_inference")
+]
+
+// SwiftUI can draw a checkbox without an NSButton. Locate its visible edges
+// relative to the label, then exercise the control through the window.
+@discardableResult
+func verify(_ view: NSView, forced: Bool, rejected: Bool = false, capture: String? = nil) throws -> [String: NSPoint] {
     func descendants(_ node: NSView) -> [NSView] { [node] + node.subviews.flatMap(descendants) }
     let menus = descendants(view).compactMap { $0 as? NSPopUpButton }
     precondition(!menus.contains { $0.itemTitles.contains("Until I stop") })
@@ -98,24 +115,14 @@ func verify(_ view: NSView, forced: Bool) throws {
     recognition.recognitionLanguages = ["en-US"]
     try VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([recognition])
     let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
-    let visibleText = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
-    precondition(visibleText.contains("Force mode"))
-    precondition(visibleText.contains("When a local model is generating"))
-    precondition(visibleText.contains("Automatic checks are paused") == forced)
-    precondition(visibleText.contains("Keep Mac awake"))
-    let buttons = descendants(view).compactMap { $0 as? NSButton }
-    for label in ["When an agent is active", "When internet is available", "When a local model is generating"] {
-        guard let row = recognition.results?.first(where: { $0.topCandidates(1).first?.string == label }) else {
-            fatalError("Missing automatic rule: " + label)
-        }
-        let y = (view.isFlipped ? 1 - row.boundingBox.midY : row.boundingBox.midY) * view.bounds.height
-        let toggle = buttons.first { button in
-            let frame = button.convert(button.bounds, to: view)
-            return abs(frame.midY - y) < 5 && abs(frame.maxX - (view.bounds.maxX - 22)) < 2
-        }
-        precondition(toggle?.isEnabled == !forced, label + " must follow Force mode")
-    }
-    let labels = ["When an agent is active", "Display", "Allow sleep below", "Lock Mac"]
+    let words = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+    let text = words.joined(separator: " ").lowercased()
+    precondition(text.contains("keep mac awake") && words.contains("Save") && !text.contains("retry save"), text)
+    precondition(text.contains("automatic checks are paused") == forced, text)
+    precondition(text.contains("pause automatic checks until you turn it off") == (!forced && !rejected), text)
+    precondition(text.contains("choose start to restore protection before using force mode") == rejected, text)
+    var points: [String: NSPoint] = [:]
+    let labels = ["Force mode", "Display", "Allow sleep below", "Lock Mac"] + conditions.map { $0.0 }
     for label in labels {
         guard let row = recognition.results?.first(where: {
             guard let text = $0.topCandidates(1).first?.string else { return false }
@@ -133,8 +140,25 @@ func verify(_ view: NSView, forced: Bool) throws {
         guard let left = ink.first, let right = ink.last else { fatalError("Missing control: " + label) }
         let inset = CGFloat(bitmap.pixelsWide - right - 1) / scale
         precondition(abs(inset - 22) <= 1, "\(label) trailing inset: \(inset) pt")
+        let width = CGFloat(right - left + 1) / scale
+        if label != "Display" && label != "Allow sleep below" {
+            precondition((12...20).contains(width), "\(label) checkbox width: \(width) pt")
+            let x = (left + right) / 2
+            points[label] = NSPoint(x: CGFloat(x) / scale, y: view.isFlipped ? CGFloat(y) / scale : view.bounds.height - CGFloat(y) / scale)
+            if label == "Force mode" {
+                // The tick contrasts with the fill inside the bezel. The
+                // controller's intent alone cannot prove the drawn state.
+                let radius = Int(3 * scale)
+                var interior: [CGFloat] = []
+                for row in (y - radius)...(y + radius) {
+                    for column in (x - radius)...(x + radius) {
+                        interior.append(bitmap.colorAt(x: column, y: row)!.usingColorSpace(.sRGB)!.redComponent)
+                    }
+                }
+                precondition((interior.max()! - interior.min()! > 0.15) == forced, "Unexpected Force checkmark")
+            }
+        }
         if label == "Display" {
-            let width = CGFloat(right - left + 1) / scale
             let menu = menus.first { $0.accessibilityLabel() == label }!
             let font = NSFont.systemFont(ofSize: 14)
             let titleWidth = menu.itemTitles.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max()!
@@ -148,66 +172,93 @@ func verify(_ view: NSView, forced: Bool) throws {
             }
         }
     }
+    if let capture, let directory = ProcessInfo.processInfo.environment["NIGHTR_PREVIEW_CAPTURES"] {
+        try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent(capture))
+    }
+    return points
+}
+
+func clickPoint(_ point: NSPoint) {
+    func mouse(_ type: NSEvent.EventType) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                           windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    NSApp.postEvent(mouse(.leftMouseUp), atStart: true)
+    window.sendEvent(mouse(.leftMouseDown))
+    if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
 }
 
 for enabled in [false, true] {
     session["force"] = enabled
-    session["draft"] = try JSONSerialization.data(withJSONObject: ["battery_protection": enabled, "dim": enabled])
+    let initial = ["battery_protection": enabled, "dim": enabled, "agent": true, "internet": true, "local_inference": false]
+    session["draft"] = try JSONSerialization.data(withJSONObject: initial)
     let view = Unmanaged<NSView>.fromOpaque(factory(Unmanaged.passUnretained(session).toOpaque())).takeRetainedValue()
     let size = view.fittingSize
     window.contentView = view
     window.setContentSize(size)
+    window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+    window.makeKeyAndOrderFront(nil)
+    defer { window.orderOut(nil) }
+    var points: [String: NSPoint] = [:]
+    func click(_ label: String) {
+        guard let point = points[label] else { fatalError("Missing checkbox: " + label) }
+        clickPoint(view.convert(point, to: nil))
+    }
     for name in [NSAppearance.Name.aqua, .darkAqua] {
         window.appearance = NSAppearance(named: name)
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
         view.layoutSubtreeIfNeeded()
-        try verify(view, forced: enabled)
-        if let directory = ProcessInfo.processInfo.environment["NIGHTR_PREVIEW_CAPTURES"] {
-            let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-            view.cacheDisplay(in: view.bounds, to: bitmap)
-            let file = "protection-" + (enabled ? "force" : "usual") + (name == .aqua ? "-light.png" : "-dark.png")
-            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent(file))
-        }
+        let file = "protection-" + (enabled ? "force" : "usual") + (name == .aqua ? "-light.png" : "-dark.png")
+        points = try verify(view, forced: enabled, capture: file)
     }
-    do {
-        let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-        view.cacheDisplay(in: view.bounds, to: bitmap)
-        let request = VNRecognizeTextRequest()
-        try VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([request])
-        guard let heading = request.results?.first(where: {
-            $0.topCandidates(1).first?.string.contains("Force mode") == true
-        }) else { fatalError("Missing Force mode heading") }
-        let rowY = (view.isFlipped ? 1 - heading.boundingBox.midY : heading.boundingBox.midY) * view.bounds.height
-        func checkboxOnHeading(in node: NSView) -> NSButton? {
-            if let button = node as? NSButton {
-                let bounds = button.convert(button.bounds, to: view)
-                if abs(bounds.midY - rowY) < 14 && abs(bounds.maxX - (view.bounds.maxX - 22)) < 2 { return button }
-            }
-            return node.subviews.lazy.compactMap(checkboxOnHeading).first
+    // Stage actual edits when automatic; the same clicks must do nothing while forced.
+    for (label, key) in conditions {
+        click(label)
+        let draft = try JSONSerialization.jsonObject(with: session["draft"] as! Data) as! [String: Any]
+        let selected = initial[key]!
+        precondition(draft[key] as? Bool == (enabled ? selected : !selected), label + " must follow Force mode")
+    }
+    let pending = session["draft"] as! Data
+    if !enabled {
+        session["requiresStart"] = true
+        click("Force mode")
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: name)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            precondition(session["force"] as? Bool == false && session["draft"] as? Data == pending)
+            let file = name == .aqua ? "force-rejected-light.png" : "force-rejected-dark.png"
+            try verify(view, forced: false, rejected: true, capture: file)
         }
-        let pending = session["draft"] as? Data
-        guard let checkbox = checkboxOnHeading(in: view), checkbox.state == (enabled ? .on : .off) else { fatalError("Missing Force mode control") }
-        window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
-        window.makeKeyAndOrderFront(nil)
-        defer { window.orderOut(nil) }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        let point = checkbox.convert(NSPoint(x: checkbox.bounds.midX, y: checkbox.bounds.midY), to: nil)
-        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-        let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0)!
-        NSApp.postEvent(up, atStart: true)
-        window.sendEvent(down)
-        if let next = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) {
-            window.sendEvent(next)
-        }
+        session["requiresStart"] = false
+        NotificationCenter.default.post(name: .init("NightrPreview.StateChanged"), object: nil)
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        precondition(session["force"] as? Bool == !enabled)
-        precondition(session["draft"] as? Data == pending
-                     && checkboxOnHeading(in: view)?.state == (enabled ? .off : .on))
+        points = try verify(view, forced: false)
+        print("Rejected Force showed Start guidance in both appearances and preserved the draft.")
     }
-
+    click("Force mode")
+    precondition(session["force"] as? Bool == !enabled && session["draft"] as? Data == pending)
+    try verify(view, forced: !enabled)
 }
 print("Protection control edges match in both appearances with the battery cutoff on and off.")
 
+// Vision includes varying amounts of whitespace before the first letter.
+// Measure the actual leading ink for headings drawn on the pane surface.
+func leadingInk(_ bounds: CGRect, in bitmap: NSBitmapImageRep, viewWidth: CGFloat) -> CGFloat {
+    let scale = CGFloat(bitmap.pixelsWide) / viewWidth
+    let top = max(0, Int((1 - bounds.maxY) * CGFloat(bitmap.pixelsHigh)))
+    let bottom = min(bitmap.pixelsHigh, Int((1 - bounds.minY) * CGFloat(bitmap.pixelsHigh)))
+    let start = max(0, Int(bounds.minX * CGFloat(bitmap.pixelsWide) - 2 * scale))
+    let end = min(bitmap.pixelsWide, Int(bounds.maxX * CGFloat(bitmap.pixelsWide)))
+    for x in start..<end {
+        for y in top..<bottom {
+            guard let ink = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                  let background = bitmap.colorAt(x: 1, y: y)?.usingColorSpace(.sRGB) else { continue }
+            if abs(ink.redComponent - background.redComponent) > 0.2 { return CGFloat(x) / scale }
+        }
+    }
+    fatalError("Missing text ink in \(bounds)")
+}
 
 guard let paneSymbol = dlsym(library, "makeNightrPanePreview") else { fatalError("Missing main pane") }
 let paneFactory = unsafeBitCast(paneSymbol, to: ViewFactory.self)
@@ -225,8 +276,9 @@ for (forced, enabled) in [(true, true), (false, true), (false, false)] {
     try VNImageRequestHandler(cgImage: bitmap.cgImage!).perform([request])
     let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
     precondition(text.contains(forced ? "end force mode" : "force mode") && text.contains(enabled ? "stop protection" : "start protection"), text)
-    if forced { precondition(text.components(separatedBy: "checks paused").count == 3, text) }
-    else { precondition(text.contains("active"), text) }
+    // Force pauses the Internet check and hides the Agent row altogether.
+    precondition(text.components(separatedBy: "checks paused").count == (forced ? 2 : 1), text)
+    precondition(text.contains("agent") == !forced && text.contains("active") == !forced, text)
     // Compare the same landmarks in points, independent of Retina scale.
     let landmarks = ["Nightr", enabled ? "Stop protection" : "Start protection", "Local models"]
     let anchors = landmarks.map { label -> CGFloat in
@@ -245,20 +297,7 @@ for (forced, enabled) in [(true, true), (false, true), (false, false)] {
                 guard let candidate = observation.topCandidates(1).first,
                       let range = candidate.string.range(of: phrase),
                       let box = try candidate.boundingBox(for: range) else { continue }
-                // Vision may include the gap after the bolt. Measure actual glyph ink.
-                let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
-                let bounds = box.boundingBox
-                let top = max(0, Int((1 - bounds.maxY) * CGFloat(bitmap.pixelsHigh)))
-                let bottom = min(bitmap.pixelsHigh, Int((1 - bounds.minY) * CGFloat(bitmap.pixelsHigh)))
-                let start = max(0, Int(bounds.minX * CGFloat(bitmap.pixelsWide) - 2 * scale))
-                let end = min(bitmap.pixelsWide, Int(bounds.maxX * CGFloat(bitmap.pixelsWide)))
-                for x in start..<end {
-                    for y in top..<bottom {
-                        guard let ink = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                              let background = bitmap.colorAt(x: 1, y: y)?.usingColorSpace(.sRGB) else { continue }
-                        if abs(ink.redComponent - background.redComponent) > 0.2 { return CGFloat(x) / scale }
-                    }
-                }
+                return leadingInk(box.boundingBox, in: bitmap, viewWidth: view.bounds.width)
             }
             fatalError("Missing status text: " + phrase)
         }
@@ -348,7 +387,9 @@ for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             guard let row = request.results?.first(where: { $0.topCandidates(1).first?.string == label }) else {
                 throw NSError(domain: "Chooser layout: missing " + label, code: 1)
             }
-            return CGPoint(x: row.boundingBox.minX * view.bounds.width, y: row.boundingBox.midY * view.bounds.height)
+            let x = label == heading ? leadingInk(row.boundingBox, in: bitmap, viewWidth: view.bounds.width)
+                                     : row.boundingBox.minX * view.bounds.width
+            return CGPoint(x: x, y: row.boundingBox.midY * view.bounds.height)
         }
         if tab == "Manual" {
             guard let field = first(NSSecureTextField.self, in: view) else { fatalError("Missing Manual password input") }
@@ -363,7 +404,7 @@ for appearance in [NSAppearance.Name.aqua, .darkAqua] {
         let positions = anchors + [CGPoint(x: tabFrame.minX, y: tabFrame.minY)]
         if let baseline {
             for (a, b) in zip(baseline, positions) {
-                precondition(abs(a.x - b.x) <= 2 && abs(a.y - b.y) <= 2, "Chooser alignment changed on " + tab)
+                precondition(abs(a.x - b.x) <= 2 && abs(a.y - b.y) <= 2, "Chooser alignment changed on \(tab): \(a) vs \(b)")
             }
         } else { baseline = positions }
     }
@@ -429,16 +470,6 @@ do {
         }
         let point = view.convert(NSPoint(x: box.midX * view.bounds.width, y: (view.isFlipped ? 1 - box.midY : box.midY) * view.bounds.height), to: nil)
         clickPoint(point)
-    }
-    func clickPoint(_ point: NSPoint) {
-        func mouse(_ type: NSEvent.EventType) -> NSEvent {
-            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                               windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-        }
-        NSApp.postEvent(mouse(.leftMouseUp), atStart: true)
-        window.sendEvent(mouse(.leftMouseDown))
-        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
     }
     window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
     window.makeKeyAndOrderFront(nil)

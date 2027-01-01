@@ -14,6 +14,46 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory design-preview
 
 Then open `http://127.0.0.1:8765/`. Stop the server with Ctrl-C.
 
+Open [the package command sample](package.html) to compare a managed update,
+same-version reinstall and uninstall for both package owners. Try cancellation
+at the simulated prompt or Stop during replacement. The preview uses sample
+versions and does not touch installed files.
+
+The [desktop install proposal](activity.html#install) shows a first launch with
+the power helper awaiting approval. Choose **Later** and then **Finish setup**,
+or simulate an upgrade with registration ready, failed or missing. All results
+are local samples, including Login Items. No services are registered.
+
+In the [Force recovery sample](activity.html#force-recovery), edit an automatic
+condition and try Force mode after a simulated ownership reset and Stop. The
+checkbox stays off, the hint explains how to recover, and the draft stays open.
+Cancel, choose **Start protection**, then return to Protection to retry Force.
+
+In the [recovery menu](activity.html#restore-protection), choose **Start
+protection** to recover and restore Force, or **Stop protection** to stay off.
+The [login pause](activity.html#login-opt-out) offers the same two actions
+when login resume is disabled. Protection settings still allow temporary Force.
+
+### Integration notes
+
+- [Helper setup (#59)](https://github.com/agenthangar/nightr/issues/59):
+  use the existing Guided Setup helper step for first-run approval, deferral
+   and retry. A verified, visible desktop install or Settings update attempts
+   registration once. Do not stack an alert over the guide, mark the
+  guide complete, or change the login, notification or Wi-Fi choices. Require
+  an unblocked signed helper reply before showing Ready. Returning users who
+  already completed the guide can resume setup from the pane. Headless
+  `--controller-only --after-update`, login and CLI launches stay quiet.
+- [Package commands (#66)](https://github.com/agenthangar/nightr/issues/66):
+  keep the published PKG-only cask while older Nightr and AgentHangar `t`
+  clients require its exact template. Before changing it, ship clients that
+  recognize both audited templates and test the upgrade from the PKG-only
+  receipt. Keep a supported update route for clients that only recognize the
+  old template. Require matching owner, version, signature and receipts; a
+  tap with a newer version must never turn a repair into an upgrade. Block
+   removal until restoration and service cleanup are confirmed. If Homebrew
+   receipt cleanup fails after removal, report the remaining record.
+
 ## Native Settings preview on macOS
 
 Open [the native pane preview](native/Open%20Settings%20Preview.command). It starts

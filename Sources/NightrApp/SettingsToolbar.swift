@@ -10,6 +10,7 @@ extension Color {
     static let nightrSurface = Color(nsColor: .nightrSurface)
     static let nightrInk = Color(nsColor: .nightrInk)
     static let nightrMuted = Color(nsColor: .nightrMuted)
+    static let nightrError = Color(nsColor: .nightrError)
     static let nightrLine = Color(nsColor: .nightrLine)
 }
 extension NSColor {
@@ -18,6 +19,7 @@ extension NSColor {
     static let nightrSurface = adaptive(light: 0xf6f5f2, dark: 0x27292e)
     static let nightrInk = adaptive(light: 0x202228, dark: 0xf3f3f5)
     static let nightrMuted = adaptive(light: 0x51565f, dark: 0xaaaeb7)
+    static let nightrError = adaptive(light: 0xac241f, dark: 0xff8178)
     static let nightrLine = adaptive(light: 0x000000, dark: 0xffffff, lightAlpha: 0.086, darkAlpha: 0.09)
     static let nightrCPU = adaptive(light: 0x086869, dark: 0x40d8db)
     static let nightrSelectedFill = adaptive(light: 0xe7e4de, dark: 0x808080, darkAlpha: 0.098)

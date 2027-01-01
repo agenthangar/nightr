@@ -7,17 +7,16 @@ import NightrCore
 struct NightrPopover: View {
     let status: ControllerStatus?
     let error: String?
-    var helperStatus: DesktopServiceStatus? = nil
-    var setupError: String? = nil
+    var helperStatus = GUIHelperSetupState.checking
     var command: (ControllerCommand) -> Void = { _ in }
     var settings: () -> Void = {}
     var setup: () -> Void = {}
+    var setupHelper: () -> Void = {}
     var quit: () -> Void = {}
     var wifiSettings: () -> Void = {}
     private var state: GUIProtectionSummary { GUIProtectionSummary(status: status, error: error) }
-    private var forced: Bool { status?.forceMode == true }
-    private var enabled: Bool { status?.state.desiredEnabled == true }
     var body: some View {
+        let actions = GUIProtectionActions(status: status, error: error, helper: helperStatus)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 NightrAppIcon().frame(width: 23, height: 23)
@@ -38,21 +37,21 @@ struct NightrPopover: View {
                     .frame(minHeight: 32, alignment: .topLeading)
                     .padding(.leading, 31)
             }
-            .foregroundStyle(forced && state.activelyProtecting ? Color.nightrAmber : Color.nightrInk)
+            .foregroundStyle(status?.forceMode == true && state.activelyProtecting ? Color.nightrAmber : Color.nightrInk)
             .padding(.top, 22).padding(.bottom, 14)
             HStack(spacing: 8) {
-                Button { command(enabled ? .stop : .start) } label: {
-                    Text(enabled ? "Stop protection" : "Start protection").frame(maxWidth: .infinity)
-                }.buttonStyle(SettingsActionStyle(primary: !enabled))
-                Button { command(forced ? .endForce : .beginForce) } label: {
-                    Group {
-                        if forced { Text("End force mode") }
-                        else { Label("Force mode", systemImage: "bolt.fill") }
-                    }.frame(maxWidth: .infinity)
-                }.buttonStyle(SettingsActionStyle(primary: forced))
-                    .help(forced ? "Return to your previous protection state" : "Keep awake until stopped")
-                    .disabled(!forced && (status?.state.pause == .ownership || status?.state.pause == .crashLimit))
-            }.disabled(status == nil && error == nil)
+                protectionButton(actions.leading)
+                protectionButton(actions.trailing)
+            }
+            if let detail = helperStatus.detail {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(detail).font(.system(size: 13)).foregroundStyle(Color.nightrMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let action = helperStatus.paneAction {
+                        Button(action.rawValue, action: setupHelper).controlSize(.small)
+                    }
+                }.padding(.top, 12)
+            }
             Divider().padding(.vertical, 20)
             LocalModelsView(observation: status?.sample.activity)
             Divider().padding(.top, 20)
@@ -83,22 +82,6 @@ struct NightrPopover: View {
                 Text(message).font(.system(size: 13)).foregroundStyle(.red).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 12)
             }
-            if let setupError {
-                Text("Power helper setup: " + setupError).font(.system(size: 13)).foregroundStyle(.red).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true).padding(.top, 12)
-            }
-            if helperStatus == nil {
-                Text("Checking setup…").font(.system(size: 13)).foregroundStyle(Color.nightrMuted).padding(.top, 12)
-            } else if helperStatus == .notRegistered || helperStatus == .requiresApproval {
-                Button(helperStatus == .requiresApproval ? "Review helper approval…" : "Set up Nightr…", action: setup)
-                    .controlSize(.small).padding(.top, 12)
-            } else if helperStatus == .missingBundleFiles {
-                Text("Required helper files are missing. Reinstall Nightr using your installation manager.")
-                    .font(.system(size: 13)).foregroundStyle(Color.nightrMuted).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
-            } else if helperStatus == .unavailable || (helperStatus == .notFound && status?.sample.setupReady != true) {
-                Text("Helper registration could not be checked. For explicit setup, run nightr setup.")
-                    .font(.system(size: 13)).foregroundStyle(Color.nightrMuted).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
-            }
             Divider().padding(.vertical, 20)
             HStack {
                 Button("Set Up…", action: setup)
@@ -108,6 +91,18 @@ struct NightrPopover: View {
             }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.nightrMuted)
         }.padding(.horizontal, 18).padding(.vertical, 22).frame(width: 318).background(Color.nightrSurface)
     }
+    @ViewBuilder private func protectionButton(_ action: GUIProtectionActions.Action) -> some View {
+        let button = Button { command(action.command) } label: {
+            Group {
+                if action.command == .beginForce { Label(action.title, systemImage: "bolt.fill") }
+                else { Text(action.title) }
+            }.frame(maxWidth: .infinity)
+        }.buttonStyle(SettingsActionStyle(primary: action.isPrimary))
+            .disabled(!action.isEnabled)
+        if let help = action.help { button.help(help) }
+        else { button }
+    }
+
     private func diagnostic(_ name: String, _ value: String, verified: Bool = false, pending: Bool = false) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text(name).foregroundStyle(Color.nightrMuted)
@@ -117,6 +112,36 @@ struct NightrPopover: View {
         }.font(.system(size: 14))
     }
 }
+
+extension GUIHelperSetupState {
+    enum PaneAction: String {
+        case finish = "Finish setup", retry = "Retry setup"
+    }
+
+    var paneAction: PaneAction? {
+        switch self {
+        case .needsRegistration, .requiresApproval: return .finish
+        case .registrationFailed, .verificationFailed, .restorationBlocked: return .retry
+        default: return nil
+        }
+    }
+
+    var detail: String? {
+        switch self {
+        case .checking: return "Checking the power helper…"
+        case .needsRegistration: return "Set up the power helper before starting protection."
+        case .requiresApproval: return "In Login Items, allow Nightr to run in the background."
+        case .enabled: return nil
+        case .missingFiles: return "Power helper files are missing. Reinstall Nightr to continue."
+        case .registrationFailed(let error): return error
+        case .outdated: return GUIHelperVerification.refreshGuidance
+        case .verificationFailed: return "The power helper didn’t respond. If retrying fails, choose Stop and Quit, then run nightr setup in Terminal."
+        case .restorationBlocked: return "Nightr still needs to restore power settings from an earlier run."
+        case .untrustedInstallation: return "Reinstall the signed copy of Nightr to verify the power helper."
+        }
+    }
+}
+
 struct NightrAppIcon: View {
     private static let icon: NSImage = {
         if let icon = Bundle.main.image(forResource: "Nightr") { return icon }

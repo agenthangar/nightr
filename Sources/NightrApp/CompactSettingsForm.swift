@@ -33,7 +33,8 @@ struct CompactSettingsForm<NetworkControl: View>: View {
     let condition: (WritableKeyPath<NightrCore.Settings, Bool>) -> Binding<Bool>
     let internet: String
     let mode: HotspotJoinMode
-    let forceMode: Bool
+    let feedback: GUIControllerFeedback
+    private var forceMode: Bool { feedback.status?.forceMode == true }
     let setForceMode: (Bool) -> Void
     var outage: String? = nil
     var repair: (() -> Void)? = nil
@@ -177,11 +178,15 @@ struct CompactSettingsForm<NetworkControl: View>: View {
                 sectionTitle("Force mode")
                 Spacer()
                 checkbox("Force mode", Binding(get: { forceMode }, set: setForceMode))
-                    .help(forceMode ? "End force mode immediately" : "Start force mode immediately")
+                    .disabled(!feedback.canToggleForce)
+                    .accessibilityHint(feedback.forceHint)
+                    .help(feedback.forceError ?? (forceMode ? "End force mode immediately" : "Start force mode immediately"))
             }
             .foregroundStyle(forceMode ? Color.nightrAmber : Color.nightrInk)
-            Text(forceMode ? "Automatic checks are paused." : "Pause automatic checks until you turn it off.")
-                .font(.system(size: 12)).foregroundStyle(Color.nightrMuted)
+            Text(verbatim: feedback.forceHint)
+                .font(.system(size: 12))
+                .foregroundStyle(feedback.forceError == nil ? Color.nightrMuted : Color.nightrError)
+                .fixedSize(horizontal: false, vertical: true)
         }
         group("Keep Mac awake") {
             if draft.forever {

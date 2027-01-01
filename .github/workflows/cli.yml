@@ -55,6 +55,8 @@ jobs:
           done
       - name: MCP protocol and stdio lifecycle checks
         run: python3 scripts/check_mcp.py --binary .build/debug/nightr-native
+      - name: Bundled CLI controlling-terminal checks
+        run: python3 scripts/check_terminal.py --binary .build/debug/nightr-native
 
   desktop-contracts:
     runs-on: macos-15
@@ -72,9 +74,11 @@ jobs:
         shell: bash
         run: |
           python3 -m pip install -r requirements-dev.txt
-          python3 -m pytest -q --junitxml=python-results.xml tests/test_location_signing.py tests/test_codesign_requirements.py
+          python3 -m pytest -q --junitxml=python-results.xml tests/test_location_signing.py tests/test_codesign_requirements.py tests/test_nightr_packaging.py tests/test_upgrade_acceptance.py tests/test_release_candidate.py tests/test_upgrade_candidate_fetch.py
           swift test --filter "$(python3 scripts/check_desktop_tests.py --filter)" 2>&1 | tee swift-results.log
           python3 scripts/check_desktop_tests.py python-results.xml swift-results.log
+          MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -typecheck scripts/observe_handoff.swift
+          python3 scripts/check_terminal.py --binary .build/debug/nightr-native
 
   preview:
     runs-on: macos-15
@@ -91,3 +95,8 @@ jobs:
           ./node_modules/.bin/playwright install --only-shell chromium
           node design-preview/check-browser.cjs | tee browser-tests.log
           grep -F 'Setup choices, skip, grants, denial and unanswered Location requests passed.' browser-tests.log
+          grep -F 'Package proposal: both owners, approval, cancellation, Stop and blocked scenarios passed.' browser-tests.log
+          grep -F 'Helper proposal: approval, deferral, retry, missing files and saved intent passed.' browser-tests.log
+          grep -F 'Protection Settings: rejected Force showed Start guidance, preserved the draft and recovered.' browser-tests.log
+          grep -F 'Protection recovery: Start replaces blocked Force while Stop stays available.' browser-tests.log
+          grep -F 'Login resume disabled: Start is reachable alongside Stop.' browser-tests.log

@@ -21,6 +21,10 @@ def sandbox(tmp_path, monkeypatch):
     app = tmp_path / "Applications/Nightr.app"
     state = tmp_path / "state"
     monkeypatch.setattr(installer, "APP", app)
+    monkeypatch.setattr(installer, "GLOBAL_LOCK", tmp_path / "update.lock")
+    monkeypatch.setattr(installer, "CONTROLLER_LOCK", tmp_path / "controller.lock")
+    monkeypatch.setattr(installer, "ROOT_MARKER", tmp_path / "transaction.json")
+    monkeypatch.setattr(installer, "STANDARD_CASKS", (tmp_path / "opt/Caskroom/nightr", tmp_path / "local/Caskroom/nightr"))
     monkeypatch.setattr(installer, "state_directory", lambda: state)
     monkeypatch.setattr(installer.sys, "platform", "darwin")
     monkeypatch.setattr(installer.shutil, "which", lambda _: None)
@@ -148,12 +152,9 @@ def test_desktop_homebrew_checks_receipt_and_cached_image(sandbox, desktop_candi
         installer.desktop_owner("ABCDE12345")
 
 
-def test_desktop_install_reverifies_before_authorization_and_reuses_image(sandbox, desktop_candidate, monkeypatch):
-    events = []
+def test_desktop_install_reverifies_before_authorization_and_reuses_image(sandbox, desktop_candidate, monkeypatch, capsys):
     monkeypatch.setattr(installer.os, "geteuid", lambda: 501)
     monkeypatch.setattr(installer.sys, "stdin", SimpleNamespace(isatty=lambda: False))
-    monkeypatch.setattr(installer, "perform", lambda *a, **kw: events.append(kw["staged"]) or {"version": "0.1.1"})
-    monkeypatch.setattr(installer, "run_passthrough", lambda args, **kw: events.append(args))
     with installer.user_package_lock():
         with pytest.raises(installer.InstallError, match="Terminal session"):
             installer.desktop_update(desktop_candidate, sandbox.root, True, [])
@@ -161,13 +162,70 @@ def test_desktop_install_reverifies_before_authorization_and_reuses_image(sandbo
         with pytest.raises(installer.InstallError, match="no longer matches"):
             installer.desktop_update(desktop_candidate, sandbox.root, True, [])
         assert installer.desktop_operation("desktop-stage", sandbox.root, "0.1.1")["state"] == "ready"
-        monkeypatch.setattr(installer, "run_passthrough", lambda *a, **kw: (_ for _ in ()).throw(installer.InstallError("cancelled")))
-        with pytest.raises(installer.InstallError, match="cancelled"):
-            installer.desktop_update(desktop_candidate, sandbox.root, True, [])
-        assert not events
-        monkeypatch.setattr(installer, "run_passthrough", lambda args, **kw: events.append(args))
-        assert installer.desktop_update(desktop_candidate, sandbox.root, True, []) == {"version": "0.1.1"}
-        assert events == [["/usr/bin/sudo", "-v"], sandbox.state / "pending-update/Nightr.dmg"]
+    image = sandbox.state / "pending-update/Nightr.dmg"
+    events = mock_direct_install(sandbox, monkeypatch)
+    monkeypatch.setattr(installer, "write_install_request", lambda *args: events.append(("request", args[2])))
+    monkeypatch.setattr(installer, "download_verified_package", lambda *a: pytest.fail("must reuse the staged image"))
+    monkeypatch.setattr(installer, "install_pkg", lambda path: events.append(("install", path.name)))
+    def cancel(*args, **kwargs): raise KeyboardInterrupt
+    with monkeypatch.context() as cancelled:
+        cancelled.setattr(installer, "run_passthrough", cancel)
+        assert installer.main(["desktop-update", "--json"]) == 1
+        assert "cancelled" in json.loads(capsys.readouterr().out)["error"]
+    assert image.is_file() and installer.read_pending() == desktop_candidate
+    assert not any(event in ("coordinate", "install") for event, _ in events)
+    events.clear()
+    assert installer.main(["desktop-update", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["version"] == "0.1.1"
+    assert not image.exists() and installer.read_pending() is None
+    assert [entry for entry in events if entry[0] not in ("mount", "verify")] == [
+        ("authorize", None), ("coordinate", "prepare-update"), ("request", "0.1.1"), ("install", "Nightr.pkg"),
+        ("guard-finish", "0.1.1"), ("coordinate", "finish-update"),
+    ]
+
+@pytest.mark.parametrize("owner", ["direct", "homebrew"])
+def test_settings_update_refused_resume_runs_once_after_unlock(sandbox, desktop_candidate, owner, monkeypatch, capsys):
+    events = []
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 501)
+    monkeypatch.setattr(installer.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(installer, "desktop_owner", lambda _: ("0.1.0", owner))
+    image = installer.download_verified_package(desktop_candidate, sandbox.root)
+    with installer.user_package_lock():
+        installer.write_pending(desktop_candidate, image if owner == "direct" else None)
+    if owner == "homebrew":
+        monkeypatch.setattr(installer, "verified_homebrew_contract", lambda _: "/synthetic/brew")
+        monkeypatch.setattr(installer, "run", lambda *a, **k: str(image))
+
+    @contextlib.contextmanager
+    def machine_lock(*, required):
+        assert required
+        events.append("locked")
+        try:
+            yield True
+        finally:
+            events.append("unlocked")
+
+    def commit(action, manifest, directory, *, resume_after_unlock, staged, global_lock_held):
+        assert action == "update" and manifest == desktop_candidate and global_lock_held
+        assert (staged is not None) == (owner == "direct")
+        events.append("committed")
+        resume_after_unlock.append("finish-update")
+        return {"version": manifest["version"], "owner": owner}
+
+    def refuse(action):
+        with installer.user_package_lock():
+            assert installer.read_pending() is None
+            assert not (installer.pending_directory() / "Nightr.dmg").exists()
+            events.append(action)
+        raise installer.InstallError("restoration unconfirmed")
+
+    monkeypatch.setattr(installer, "global_installation_lock", machine_lock)
+    monkeypatch.setattr(installer, "perform", commit)
+    monkeypatch.setattr(installer, "coordinate", refuse)
+    assert installer.main(["desktop-update"]) == 1
+    assert events == ["locked", "committed", "unlocked", "finish-update"]
+    assert "protection could not resume" in capsys.readouterr().err
+
 
 def test_lock_excludes_concurrent_update_and_rejects_symlink(sandbox):
     with installer.installation_lock():
@@ -216,7 +274,10 @@ def test_fixed_system_installer_is_only_elevation(monkeypatch, tmp_path):
 @pytest.fixture
 def mocked_update(sandbox, monkeypatch):
     sandbox.app.mkdir(parents=True)
-    sandbox.state.mkdir(parents=True, mode=0o700)
+    return mock_direct_install(sandbox, monkeypatch)
+
+def mock_direct_install(sandbox, monkeypatch):
+    sandbox.state.mkdir(parents=True, mode=0o700, exist_ok=True)
     cache = sandbox.state / "packages"; cache.mkdir()
     old = cache / "Nightr-0.1.0-universal.dmg"; old.write_bytes(b"old signed image")
     installer.write_record("direct", "0.1.0", "ABCDE12345", installer._sha256(old))
@@ -229,18 +290,155 @@ def mocked_update(sandbox, monkeypatch):
         events.append(("mount", path.name)); yield mount
     monkeypatch.setattr(installer, "mounted_dmg", mounted)
     monkeypatch.setattr(installer, "download_verified_package", lambda *a: new)
+    installed = "0.1.0"
     def verify(path, team, version=None):
-        events.append(("verify", version)); return version or "0.1.0"
+        nonlocal installed
+        if path == sandbox.app and version:
+            installed = version
+        events.append(("verify", version)); return version or installed
     monkeypatch.setattr(installer, "verify_app", verify)
     monkeypatch.setattr(installer, "homebrew_receipt", lambda *a, **k: False)
-    monkeypatch.setattr(installer, "global_installation_lock", lambda **kwargs: contextlib.nullcontext(True))
+    def machine_lock(*, required, path=None):
+        assert required
+        return contextlib.nullcontext(installer.PackageLockHandle(-1, path or installer.GLOBAL_LOCK))
+    monkeypatch.setattr(installer, "global_installation_lock", machine_lock)
     monkeypatch.setattr(installer, "verify_installed_root", lambda: None)
     monkeypatch.setattr(installer, "verify_package", lambda *a: None)
     monkeypatch.setattr(installer, "check_owned_link", lambda: None)
     monkeypatch.setattr(installer, "coordinate", lambda action: events.append(("coordinate", action)))
+    monkeypatch.setattr(installer.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    def authorize(arguments, **kwargs):
+        assert arguments == ["/usr/bin/sudo", "-v"]
+        events.append(("authorize", None))
+    monkeypatch.setattr(installer.subprocess, "run", authorize)
     monkeypatch.setattr(installer, "finish_install_transaction", lambda transaction, team, **kwargs: events.append(("guard-" + kwargs.get("operation", "finish"), installer.read_record()["version"])))
-    monkeypatch.setattr(installer, "run", lambda *a, **k: plistlib.dumps({"pkg-version": "0.1.1"}).decode())
+    def run(arguments, **kwargs):
+        if arguments[0] == "/usr/bin/codesign":
+            assert arguments[-1] == installer.INSTALL_GUARD
+            return ""
+        assert arguments == ["/usr/sbin/pkgutil", "--pkg-info-plist", "ai.nightr.package"]
+        return plistlib.dumps({"pkg-version": installed}).decode()
+    monkeypatch.setattr(installer, "run", run)
     return events
+
+@pytest.mark.parametrize("outcome", ["no-tty", "denied", "timeout", "interrupt"])
+@pytest.mark.parametrize("owner", ["direct", "homebrew"])
+def test_failed_authorization_preserves_running_controller(sandbox, mocked_update, monkeypatch, capsys, outcome, owner):
+    if owner == "homebrew":
+        installer.write_record("homebrew", "0.1.0", "ABCDE12345")
+        monkeypatch.setattr(installer, "verified_homebrew_contract", lambda data: "/brew")
+        monkeypatch.setattr(installer, "verify_installed_receipt", lambda team: "0.1.0")
+        monkeypatch.setattr(installer, "verify_homebrew_receipt", lambda *args: None)
+    monkeypatch.setattr(installer, "latest_manifest", lambda _: manifest("0.1.1"))
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 501)
+    monkeypatch.setattr(installer.sys, "stdin", SimpleNamespace(isatty=lambda: outcome != "no-tty"))
+    attempts = []
+    def reject(command, **kwargs):
+        attempts.append(command)
+        if outcome == "interrupt":
+            raise KeyboardInterrupt
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(command, 180)
+        raise subprocess.CalledProcessError(1, command)
+    monkeypatch.setattr(installer.subprocess, "run", reject)
+    assert installer.main(["update", "--json"]) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert not [event for event in mocked_update if event[0].startswith(("coordinate", "guard-"))]
+    assert attempts == ([] if outcome == "no-tty" else [["/usr/bin/sudo", "-v"]])
+    assert "reboot" not in error and "rollback" not in error
+    assert installer.read_record()["version"] == "0.1.0"
+    assert not (sandbox.state / "install-request.json").exists()
+
+@pytest.mark.parametrize("defect", ["receipt", "guard"])
+def test_matching_direct_record_cannot_bypass_installed_verification(sandbox, mocked_update, monkeypatch, capsys, defect):
+    monkeypatch.setattr(installer, "latest_manifest", lambda _: manifest("0.1.1"))
+    def run(arguments, **kwargs):
+        if arguments[0] == "/usr/bin/codesign" and defect == "guard":
+            raise installer.InstallError("guard signature invalid")
+        return plistlib.dumps({"pkg-version": "0.1.9"}).decode()
+    def write(*args): raise OSError("request not written")
+    monkeypatch.setattr(installer, "run", run)
+    monkeypatch.setattr(installer, "write_install_request", write)
+    assert installer.main(["update", "--json"]) == 1
+    assert defect in json.loads(capsys.readouterr().out)["error"]
+    assert not [event for event, _ in mocked_update if event in ("authorize", "coordinate")]
+
+
+@pytest.mark.parametrize("outcome", ["lost reply", "interrupt", "busy", "marker", "receipt", "owner"])
+@pytest.mark.parametrize("owner", ["direct", "homebrew"])
+def test_uncertain_prepare_requires_verified_clean_shutdown(sandbox, mocked_update, monkeypatch, capsys, outcome, owner):
+    if owner == "homebrew":
+        installer.write_record("homebrew", "0.1.0", "ABCDE12345")
+        monkeypatch.setattr(installer, "verified_homebrew_contract", lambda data: "/brew")
+    monkeypatch.setattr(installer, "latest_manifest", lambda _: manifest("0.1.1"))
+    monkeypatch.setattr(installer, "install_pkg", lambda _: pytest.fail("no mutation after a lost acknowledgement"))
+    monkeypatch.setattr(installer, "write_install_request", lambda *args: pytest.fail("no request after a lost acknowledgement"))
+    actions = []
+    def coordinate(action):
+        actions.append(action)
+        if action == "prepare-update":
+            if outcome == "marker": installer.ROOT_MARKER.touch()
+            if outcome == "interrupt": raise KeyboardInterrupt
+            raise installer.InstallError("lost prepare reply")
+        if action == "check-update-recovery":
+            if outcome == "busy": raise installer.InstallError("owner still draining")
+        elif action == "finish-update":
+            # The recovery check runs under the gate; the launch must not.
+            with installer.user_package_lock(): pass
+    def verify_brew(brew, version):
+        assert (brew, version) == ("/brew", "0.1.0")
+        if actions and outcome == "owner": raise installer.InstallError("owner changed")
+    monkeypatch.setattr(installer, "coordinate", coordinate)
+    monkeypatch.setattr(installer, "verify_installed_receipt",
+                        lambda team: "0.1.9" if actions and outcome == "receipt" else "0.1.0")
+    monkeypatch.setattr(installer, "verify_homebrew_receipt", verify_brew)
+    monkeypatch.setattr(installer, "homebrew_receipt", lambda **kw: bool(actions) and outcome == "owner")
+    assert installer.main(["update", "--json"]) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert installer.read_record()["version"] == "0.1.0"
+    if outcome in ("lost reply", "interrupt"):
+        assert actions == ["prepare-update", "check-update-recovery", "finish-update"]
+        assert ("interrupted" if outcome == "interrupt" else "lost prepare reply") in error
+    else:
+        assert actions == (["prepare-update", "check-update-recovery"] if outcome == "busy" else ["prepare-update"])
+        assert "could not confirm" in error
+
+
+@pytest.mark.parametrize("failure", ["request", "interrupt", "rollback", "wrong receipt", "changed before request"])
+def test_direct_update_recovers_only_a_verified_payload(sandbox, mocked_update, monkeypatch, capsys, failure):
+    monkeypatch.setattr(installer, "latest_manifest", lambda _: manifest("0.1.1"))
+    installs = []
+    def install(package):
+        installs.append(package)
+        if failure == "interrupt": raise KeyboardInterrupt
+        if len(installs) == 1: raise installer.InstallError("simulated package error")
+    def receipt(team):
+        mocked_update.append(("receipt", team))
+        changed = failure == "changed before request" and ("coordinate", "prepare-update") in mocked_update
+        return "0.1.1" if changed or (failure == "wrong receipt" and installs) else "0.1.0"
+    monkeypatch.setattr(installer, "install_pkg", install)
+    monkeypatch.setattr(installer, "verify_installed_receipt", receipt)
+    if failure in ("request", "changed before request"):
+        def write(*args): raise OSError("request not written")
+        monkeypatch.setattr(installer, "write_install_request", write)
+    assert installer.main(["update", "--json"]) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert installer.read_record()["version"] == "0.1.0"
+    assert len(installs) == {"request": 0, "changed before request": 0, "interrupt": 1, "rollback": 2, "wrong receipt": 2}[failure]
+    commands = [action for event, action in mocked_update if event == "coordinate"]
+    if failure in ("request", "rollback"):
+        assert commands == ["prepare-update", "finish-update"]
+        if failure == "request":
+            assert "request not written" in error
+            assert not any(event.startswith("guard-") for event, _ in mocked_update)
+        else:
+            assert "previous signed version was restored" in error
+            assert mocked_update[-3:] == [("receipt", "ABCDE12345"), ("guard-finish", "0.1.0"), ("coordinate", "finish-update")]
+    else:
+        assert commands == ["prepare-update"]
+        assert ("guard-finish", "0.1.0") not in mocked_update
+        assert {"interrupt": "interrupted", "wrong receipt": "rollback version",
+                "changed before request": "could not confirm"}[failure] in error
 
 def test_successful_update_coordinates_and_preserves_external_state(sandbox, mocked_update, monkeypatch):
     config = sandbox.state / "config.json"; config.write_text("settings and enabled intent")
@@ -250,11 +448,14 @@ def test_successful_update_coordinates_and_preserves_external_state(sandbox, moc
     assert post == ["finish-update"]
     assert result["version"] == "0.1.1"
     assert [event[1] for event in mocked_update if event[0] == "coordinate"] == ["prepare-update"]
+    if os.geteuid() != 0:
+        assert mocked_update.index(("authorize", None)) < mocked_update.index(("coordinate", "prepare-update"))
     assert config.read_text() == "settings and enabled intent"
     assert (sandbox.state / "packages/Nightr-0.1.0-universal.dmg").exists()
 
 def test_failed_update_rolls_back_verified_prior_package(sandbox, mocked_update, monkeypatch):
     attempts = []
+    monkeypatch.setattr(installer, "run", lambda *a, **k: plistlib.dumps({"pkg-version": "0.1.0"}).decode())
     def install(package):
         attempts.append(package)
         if len(attempts) == 1: raise installer.InstallError("simulated interruption")
@@ -278,27 +479,42 @@ def test_tampered_rollback_prevents_stopping_or_installing(sandbox, mocked_updat
         installer.perform("update", manifest("0.1.1"), sandbox.root)
     assert ("coordinate", "prepare-update") not in mocked_update
 
-def test_homebrew_update_coordinates_relinquishes_and_keeps_owner(sandbox, monkeypatch):
+def test_homebrew_update_coordinates_relinquishes_and_keeps_owner(sandbox, monkeypatch, capsys):
     sandbox.app.mkdir(parents=True)
     installer.write_record("homebrew", "0.1.0", "ABCDE12345")
     events = []
-    monkeypatch.setattr(installer, "verify_app", lambda *a, **k: "0.1.0")
-    monkeypatch.setattr(installer, "homebrew_receipt", lambda *a, **k: True)
+    monkeypatch.setattr(installer.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 501)
+    monkeypatch.setattr(installer, "latest_manifest", lambda _: manifest("0.1.1"))
     monkeypatch.setattr(installer, "verified_homebrew_contract", lambda *a, **k: "/opt/homebrew/bin/brew")
     installed_versions = iter(["0.1.0", "0.1.1"])
     monkeypatch.setattr(installer, "verify_installed_receipt", lambda team: next(installed_versions))
-    monkeypatch.setattr(installer, "verify_homebrew_receipt", lambda *args: None)
-    monkeypatch.setattr(installer, "global_installation_lock", lambda **kwargs: contextlib.nullcontext(True))
-    monkeypatch.setattr(installer, "verify_installed_root", lambda: None)
+    monkeypatch.setattr(installer, "verify_homebrew_receipt", lambda brew, version: events.append("receipt " + version))
     monkeypatch.setattr(installer, "assert_no_marker", lambda: events.append("no marker"))
     monkeypatch.setattr(installer, "coordinate", lambda action: events.append(action))
     monkeypatch.setattr(installer, "run_passthrough", lambda arguments, **kwargs: events.append(arguments))
     handle = installer.PackageLockHandle(-1, installer.GLOBAL_LOCK)
     monkeypatch.setattr(handle, "release", lambda: events.append("unlock update"))
     monkeypatch.setattr(handle, "acquire", lambda: events.append("lock update"))
-    result = installer.perform("update", manifest("0.1.1"), sandbox.root, global_lock_held=handle)
-    assert result["owner"] == "homebrew"
-    assert events == ["prepare-update", "unlock update", ["/opt/homebrew/bin/brew", "upgrade", "--cask", "agenthangar/tap/nightr"], "lock update", "no marker"]
+    @contextlib.contextmanager
+    def machine_lock(*, required, path=None):
+        assert required
+        if path == installer.CONTROLLER_LOCK:
+            events.append("exclusive controller")
+            yield True
+        else:
+            yield handle
+            handle.release()
+    monkeypatch.setattr(installer, "global_installation_lock", machine_lock)
+    assert installer.main(["update", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == installer.read_record()
+    assert result["owner"] == "homebrew" and result["version"] == "0.1.1"
+    assert events == [
+        "no marker", "receipt 0.1.0", ["/usr/bin/sudo", "-v"], "prepare-update",
+        "exclusive controller", "unlock update", ["/opt/homebrew/bin/brew", "upgrade", "--cask", "agenthangar/tap/nightr"],
+        "lock update", "no marker", "receipt 0.1.1", "unlock update", "finish-update",
+    ]
 
 
 def test_main_resumes_only_after_update_lock_has_been_released(sandbox, monkeypatch):
@@ -586,7 +802,7 @@ def test_homebrew_only_is_limited_to_fresh_install(sandbox, brew_test_state, mon
 
 
 @pytest.mark.parametrize("variant", ["valid", "missing", "wrong tap", "missing tap", "wrong version", "malformed", "metadata symlink", "receipt symlink", "oversized"])
-def test_qualified_homebrew_receipt_reads_only_the_real_installed_metadata(tmp_path, monkeypatch, variant):
+def test_qualified_homebrew_receipt_reads_only_the_real_installed_metadata(sandbox, tmp_path, monkeypatch, variant):
     caskroom = tmp_path / "Caskroom"
     receipt = cask_receipt(caskroom, "0.1.0")
     if variant == "missing":
@@ -734,11 +950,95 @@ def test_caskroom_uses_token_entry_to_check_ownership(sandbox, monkeypatch):
         installer.homebrew_receipt()
 
 
-def test_missing_brew_requires_known_direct_owner_and_absent_standard_receipts(monkeypatch):
+@pytest.fixture
+def cask_prefixes(sandbox, monkeypatch):
+    selected = sandbox.root / "selected/Caskroom/nightr"
+    monkeypatch.setattr(installer, "homebrew_cask_directory", lambda _: selected)
+    monkeypatch.setattr(installer.shutil, "which", lambda _: "/brew")
+    return SimpleNamespace(selected=selected, standards=installer.STANDARD_CASKS)
+
+
+@pytest.mark.parametrize("case", ["selected", "off-prefix", "dangling-off-prefix", "ambiguous", "unreadable"])
+def test_homebrew_receipt_checks_all_prefixes(sandbox, cask_prefixes, monkeypatch, case):
+    if case in ("selected", "ambiguous"):
+        cask_prefixes.selected.mkdir(parents=True)
+    if case in ("off-prefix", "dangling-off-prefix", "ambiguous"):
+        other = cask_prefixes.standards[0]
+        other.parent.mkdir(parents=True, exist_ok=True)
+        if case == "dangling-off-prefix":
+            other.symlink_to(other.parent / "missing")
+        else:
+            other.mkdir()
+    if case == "unreadable":
+        original = Path.lstat
+        def attributes(path, *args, **kwargs):
+            if path == cask_prefixes.standards[1]:
+                raise PermissionError("synthetic unreadable receipt")
+            return original(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "lstat", attributes)
+    if case == "selected":
+        # A lone custom-prefix receipt remains a valid Homebrew owner.
+        assert installer.homebrew_receipt() is True
+    else:
+        match = {"off-prefix": "unresolved", "dangling-off-prefix": "unresolved",
+                 "ambiguous": "ambiguous", "unreadable": "could not be checked"}[case]
+        with pytest.raises(installer.InstallError, match=match):
+            installer.homebrew_receipt()
+
+
+def test_direct_adoption_rejects_off_prefix_receipt_without_mutation(sandbox, cask_prefixes, monkeypatch):
+    cask_prefixes.standards[0].mkdir(parents=True)
+    def unexpected():
+        raise AssertionError("direct adoption continued with unresolved ownership")
+    monkeypatch.setattr(installer, "verify_installed_root", unexpected)
+    with pytest.raises(installer.InstallError, match="unresolved"):
+        installer.adopt_direct(manifest(), sandbox.root)
+    assert installer.read_record() is None
+
+
+def test_first_update_rejects_off_prefix_receipt_before_adoption(sandbox, cask_prefixes, monkeypatch):
+    sandbox.app.mkdir(parents=True)
+    cask_prefixes.standards[0].mkdir(parents=True)
+    def unexpected(*args, **kwargs):
+        raise AssertionError("first update continued with unresolved ownership")
+    monkeypatch.setattr(installer, "verify_installed_root", unexpected)
+    monkeypatch.setattr(installer, "coordinate", unexpected)
+    with pytest.raises(installer.InstallError, match="unresolved"):
+        installer.perform("update", manifest("0.1.1"), sandbox.root)
+    assert installer.read_record() is None
+
+
+def test_desktop_stage_rejects_off_prefix_receipt_before_staging(sandbox, cask_prefixes, monkeypatch):
+    make_app(sandbox.app)
+    data = manifest("0.1.1")
+    monkeypatch.setattr(installer, "latest_manifest", lambda _: data)
+    monkeypatch.setattr(installer, "verify_installed_receipt", lambda _: "0.1.0")
+    def unexpected(*args, **kwargs):
+        raise AssertionError("desktop staging continued with unresolved ownership")
+    monkeypatch.setattr(installer, "download_verified_package", unexpected)
+    cask_prefixes.standards[0].mkdir(parents=True)
+    with pytest.raises(installer.InstallError, match="unresolved"):
+        installer.desktop_operation("desktop-stage", sandbox.root, "0.1.1")
+    assert not (sandbox.state / "pending-update").exists()
+    assert installer.read_record() is None
+
+
+def test_explicit_homebrew_adoption_rejects_ambiguous_prefixes(sandbox, cask_prefixes, monkeypatch):
+    cask_receipt(cask_prefixes.selected.parent, "0.1.0")
+    cask_prefixes.standards[0].mkdir(parents=True)
+    monkeypatch.setattr(installer, "verify_installed_receipt", lambda _: "0.1.0")
+    with pytest.raises(installer.InstallError, match="ambiguous"):
+        installer.adopt_homebrew(manifest(), None, "/brew")
+    assert installer.read_record() is None
+
+
+def test_missing_brew_requires_known_direct_owner_and_absent_standard_receipts(tmp_path, monkeypatch):
+    standards = (tmp_path / "opt/Caskroom/nightr", tmp_path / "local/Caskroom/nightr")
+    monkeypatch.setattr(installer, "STANDARD_CASKS", standards)
     monkeypatch.setattr(installer.shutil, "which", lambda _: None)
     original = Path.lstat
     def attributes(path, *args, **kwargs):
-        if str(path) in ("/opt/homebrew/Caskroom/nightr", "/usr/local/Caskroom/nightr"): raise FileNotFoundError
+        if path in standards: raise FileNotFoundError
         return original(path, *args, **kwargs)
     monkeypatch.setattr(Path, "lstat", attributes)
     assert installer.homebrew_receipt(known_direct=True) is False
@@ -779,7 +1079,7 @@ def test_explicit_manual_direct_claim_verifies_package_when_brew_is_absent(sandb
     verified = []
     original_lstat = Path.lstat
     def attributes(path, *args, **kwargs):
-        if str(path) in ("/opt/homebrew/Caskroom/nightr", "/usr/local/Caskroom/nightr"): raise FileNotFoundError
+        if path in installer.STANDARD_CASKS: raise FileNotFoundError
         return original_lstat(path, *args, **kwargs)
     @contextlib.contextmanager
     def mounted(path, directory): yield mount
@@ -804,6 +1104,692 @@ def test_explicit_manual_direct_claim_verifies_package_when_brew_is_absent(sandb
     verified.clear()
     assert installer.adopt_direct(manifest(), sandbox.root, explicit_claim=True)["owner"] == "direct"
     assert verified == expected
+
+
+class PackageHost:
+    """Synthetic macOS boundaries for the complete repair and removal coordinators."""
+
+    def __init__(self, sandbox, capsys):
+        self.root, self.app, self.state = sandbox.root, sandbox.app, sandbox.state
+        self.capsys = capsys
+        self.release = manifest()
+        self.payload = b"synthetic signed 0.1.0 image"
+        self.digest = hashlib.sha256(self.payload).hexdigest()
+        self.release["asset"].update(size=len(self.payload), sha256=self.digest)
+        self.tap = installer.AUDITED_CASK_TEMPLATE.replace("{{VERSION}}", "0.1.0").replace("{{SHA256}}", self.digest)
+        self.brew = str((self.root / "bin/brew").resolve())
+        self.caskroom = self.root / "Caskroom"
+        self.cask = self.caskroom / "nightr"
+        self.brew_image = self.root / "brew-cache.dmg"
+        self.cache = self.state / "packages" / self.release["asset"]["name"]
+        self.request = self.state / "install-request.json"
+        self.guard = self.root / "ai.nightr.installguard"
+        self.guard.touch(mode=0o755)
+        self.mount = self.root / "mounted"
+        self.pkg = self.mount / "Nightr.pkg"
+        for app in (self.app, self.mount / "Nightr.app"):
+            make_app(app)
+            app.chmod(0o755)
+            (app / "Contents").chmod(0o755)
+            binaries = app / "Contents/MacOS"
+            binaries.mkdir(mode=0o755)
+            for name in ("nightr-native", "nightr-powerhelper", "NightrNetworkWorker"):
+                (binaries / name).touch(mode=0o755)
+        self.pkg.write_bytes(b"synthetic installer")
+        self.identity = self.app.stat()
+        self.config = Path(os.environ["XDG_CONFIG_HOME"]) / "nosleep/config.json"
+        assert self.root in self.config.parents
+        self.config.parent.mkdir(parents=True)
+        self.preferences = b'{"battery_below":23,"launch_at_login":false,"hotspot_ssid":"Sample"}'
+        self.config.write_bytes(self.preferences)
+        self.events, self.downloads, self.locks, self.held = [], [], [], []
+        self.signed, self.assessed = set(), set()
+        self.installed_at = 1700000000
+        self.fault = None
+        self.failure_stderr = None
+        self.tty = True
+
+    def seed(self, owner):
+        self.record = installer.write_record(owner, "0.1.0", "ABCDE12345", self.digest if owner == "direct" else None)
+        (self.state / "runtime").mkdir(mode=0o700)
+        if owner == "homebrew":
+            self.receipt = cask_receipt(self.caskroom, "0.1.0")
+            self.recipe = self.receipt.parent / "0.1.0/20261230101010.001/Casks/nightr.internal.json"
+            self.recipe.parent.mkdir(parents=True)
+            self.recipe.write_text(json.dumps({"version": "0.1.0", "artifacts": []}))
+            self.original_cask = (self.receipt.read_bytes(), self.recipe.read_bytes())
+        else:
+            self.cache.parent.mkdir(mode=0o700)
+            self.cache.write_bytes(self.payload)
+
+    def restore_signed_package(self):
+        # Model /usr/sbin/installer from the matching read-only image. The
+        # standalone package has no access to the account or Homebrew state.
+        assert not self.app.exists() and not self.guard.exists()
+        installer.assert_no_marker()
+        installer.shutil.copytree(self.mount / "Nightr.app", self.app)
+        self.identity = self.app.stat()
+        self.guard.touch(mode=0o755)
+        self.installed_at += 10
+
+    def invoke(self, action, *, answer=None, status=0):
+        def respond():
+            assert answer is not None and not self.events, "unexpected interactive prompt"
+            self.events.append("consent")
+            return answer
+
+        self.action = action
+        installer.sys.stdin.readline = respond
+        actual = installer.main([action, "--json"])
+        output = self.capsys.readouterr()
+        assert actual == status, output
+        assert not self.held
+        assert self.config.read_bytes() == self.preferences
+        result = json.loads(output.out)
+        if status:
+            assert result["error"]
+        return result, output.err
+
+    def download(self, url, path, maximum):
+        assert self.action in ("reinstall", "adopt-direct") and "authorize" not in self.events
+        self.downloads.append(url)
+        if url == "https://github.com/agenthangar/nightr/releases/download/v0.1.0/nightr-release.json":
+            return path.write_text(json.dumps(self.release))
+        assert url == self.release["asset"]["url"] and self.record["owner"] == "direct"
+        return path.write_bytes(self.payload)
+
+    def mounted(self, image, directory):
+        assert image.read_bytes() == self.payload
+        return contextlib.nullcontext(self.mount)
+
+    @contextlib.contextmanager
+    def machine_lock(self, *, required, path=None, **kwargs):
+        path = path or installer.GLOBAL_LOCK
+        assert required and path not in self.locks, "machine gate was dropped and reacquired"
+        self.locks.append(path)
+        if path == installer.CONTROLLER_LOCK:
+            assert self.held == [installer.GLOBAL_LOCK] and self.events[-1] == "prepare-update"
+            if self.action == "uninstall":
+                assert kwargs.get("identify"), "the guard must be able to identify the controller lock owner"
+            if self.fault == "controller-lock":
+                raise installer.InstallError("Another Nightr controller is running. Stop it before removing Nightr.")
+        self.held.append(path)
+        try:
+            yield True
+        finally:
+            released = self.held.pop()
+            assert released == path
+
+    def event(self, name, gates=2):
+        assert self.held == [installer.GLOBAL_LOCK, installer.CONTROLLER_LOCK][:gates]
+        if name == "finish-update":
+            assert not installer.ROOT_MARKER.exists()
+            with installer.user_package_lock(): pass
+        else:
+            with pytest.raises(installer.InstallError, match="Another"):
+                with installer.user_package_lock(): pass
+        self.events.append(name)
+        if self.fault == name:
+            raise subprocess.CalledProcessError(1, name, stderr=self.failure_stderr)
+
+    def brew_command(self, args, env):
+        assert env["HOMEBREW_NO_AUTO_UPDATE"] == env["HOMEBREW_NO_INSTALL_FROM_API"] == "1"
+        if "authorize" in self.events:
+            # Homebrew can invalidate sudo's ticket. Its next call must be after removal.
+            assert "uninstall" in self.events and not self.guard.exists()
+        if args == ["--caskroom"]:
+            return str(self.caskroom)
+        assert self.record["owner"] == "homebrew"
+        if args == ["tap"]:
+            return "agenthangar/tap\n"
+        assert args[1:] == ["--cask", "agenthangar/tap/nightr"]
+        if args[0] == "cat":
+            return self.tap
+        if args[0] == "fetch":
+            self.brew_image.write_bytes(self.payload)
+            return ""
+        if args[0] == "--cache":
+            return str(self.brew_image)
+        if args[0] == "install":
+            assert not self.held and not self.cask.exists() and installer.read_record() is None
+            self.restore_signed_package()
+            cask_receipt(self.caskroom, self.release["version"])
+            self.events.append("brew-install")
+            return ""
+        assert args[0] == "uninstall" and self.action == "uninstall", args
+        assert env["HOMEBREW_NO_AUTOREMOVE"] == "1" and installer.read_record() is None
+        self.event("brew-uninstall")
+        if self.fault != "pinned":
+            self.cask.rename(self.root / "discarded-cask")
+        return ""
+
+    def packagekit(self, args):
+        assert args == ["-pkg", str(self.pkg), "-target", "/"]
+        request = json.loads(self.request.read_text())
+        assert request["owner"] == installer.current_process_identity()
+        assert request["packagePath"] == str(self.pkg)
+        assert request["version"] == request["originalVersion"] == "0.1.0"
+        operation = request["operation"]
+        self.event(operation)
+        if operation == "install":
+            self.transaction = request["transaction"]
+            if self.fault in ("refused", "changed-on-refusal"):
+                if self.fault == "changed-on-refusal":
+                    self.installed_at += 1
+                raise subprocess.CalledProcessError(1, args)
+            if self.fault == "timeout":
+                raise subprocess.TimeoutExpired(args, 180)
+            if self.fault == "pending":
+                installer.ROOT_MARKER.write_text("pending")
+                raise subprocess.CalledProcessError(1, args)
+        else:
+            assert operation == "rollback" and request["transaction"] == self.transaction
+            assert self.events[-2] == "rollback-ready"
+        installer.ROOT_MARKER.write_text("complete")
+        if self.fault != "stale-time":
+            self.installed_at += 10
+        if self.fault == "receipt-swap":
+            self.receipt.write_text(self.receipt.read_text() + "\n")
+        if self.fault == "commit-tamper":
+            self.cache.write_bytes(b"changed after package installation")
+        if operation == "install" and self.fault in ("verified-rollback", "rollback-tamper"):
+            if self.fault == "rollback-tamper":
+                self.cache.write_bytes(b"replaced during repair")
+            raise subprocess.CalledProcessError(1, args)
+
+    def guard_command(self, operation, *args):
+        self.event(operation, 0 if operation == "uninstall-check" else 2)
+        if operation in ("finish", "rollback-ready"):
+            assert args == (self.transaction,)
+            if installer.ROOT_MARKER.read_text() != "complete":
+                raise subprocess.CalledProcessError(1, operation)
+            if operation == "finish":
+                installer.ROOT_MARKER.unlink()
+            return
+        if operation == "uninstall-check":
+            assert not args
+            return
+        assert args == ("0.1.0", str(self.identity.st_dev % (1 << 64)), str(self.identity.st_ino))
+        if operation == "uninstall-check-services":
+            return
+        assert operation == "uninstall" and installer.read_record() == self.record
+        if self.fault == "after-staging":
+            installer.ROOT_MARKER.with_name("uninstall-transaction.json").write_text("authorized")
+            self.app.rename(self.root / "removed.app")
+            raise subprocess.CalledProcessError(130, operation)
+        self.app.rename(self.root / "discarded-app")
+        self.guard.unlink()
+        if self.fault == "marker":
+            installer.ROOT_MARKER.with_name("uninstall-completed.json").touch()
+        elif self.fault == "changed-owner":
+            installer.write_record("homebrew", "0.1.1", "ABCDE12345")
+        elif self.fault == "changed-tab":
+            self.receipt.write_text(self.receipt.read_text() + "\n")
+        elif self.fault == "changed-recipe":
+            self.recipe.write_text('{"artifacts":[]}')
+        elif self.fault == "changed-prefix":
+            self.caskroom = self.root / "other-Caskroom"
+        elif self.fault == "changed-tap":
+            self.tap += '\nuninstall quit: "ai.nightr.app"\n'
+
+    def command(self, args, **kwargs):
+        assert kwargs["check"] and 0 < kwargs["timeout"] <= 900
+        tool, *arguments = args
+        output = ""
+        if tool == self.brew:
+            output = self.brew_command(arguments, kwargs["env"])
+        elif tool == "/usr/bin/codesign":
+            assert "--verify" in arguments and 'subject.OU] = "ABCDE12345"' in arguments[-2]
+            target = Path(arguments[-1])
+            assert self.root in target.parents and target.exists()
+            self.signed.add(target)
+        elif tool == "/usr/sbin/spctl":
+            assert "--assess" in arguments
+            self.assessed.add(Path(arguments[-1]))
+        elif args == ["/usr/sbin/pkgutil", "--check-signature", str(self.pkg)]:
+            team = "OTHER12345" if self.fault == "signature" else "ABCDE12345"
+            output = f"Developer ID Installer: Synthetic ({team})\n"
+        elif args == ["/usr/sbin/pkgutil", "--pkg-info-plist", "ai.nightr.package"]:
+            version = "0.1.1" if self.fault == "receipt-version" else "0.1.0"
+            output = plistlib.dumps({"pkg-version": version, "install-time": self.installed_at}).decode()
+        elif args == ["/usr/sbin/pkgutil", "--pkgs"]:
+            assert self.held == [installer.GLOBAL_LOCK, installer.CONTROLLER_LOCK]
+            output = "ai.nightr.package\n" if self.fault == "pkg-receipt" else "ai.nightr.package.other\n"
+        elif tool == str(self.app / "Contents/MacOS/nightr-native"):
+            if arguments == ["stop"]:
+                self.event("stop", 1)
+                (self.state / "runtime/stop.json").write_text('"877dedda-245d-4c6c-83ab-f3932d3fc663"')
+            else:
+                assert len(arguments) == 2 and arguments[0] == "package"
+                action = arguments[1]
+                self.event(action, {"prepare-update": 1, "finish-update": 0}.get(action, 2))
+        elif args == ["/usr/bin/sudo", "-v"]:
+            assert {self.app, self.guard} <= self.signed and self.app in self.assessed
+            if self.action == "reinstall":
+                assert self.mount / "Nightr.app" in self.signed
+                assert {self.mount / "Nightr.app", self.pkg} <= self.assessed
+            else:
+                assert self.events == ["consent"]
+            self.event("authorize", 0)
+            if self.fault == "changed-during-approval":
+                self.installed_at += 1
+        elif args == ["/usr/bin/sudo", "-n", "-v"]:
+            assert self.events[-1] == "authorize" and not self.held
+            if self.fault == "uncached":
+                raise subprocess.CalledProcessError(1, args, stderr="private approval detail")
+        else:
+            assert args[:3] == ["/usr/bin/sudo", "-n", "--"], args
+            assert self.events.count("authorize") == 1
+            if self.fault == "uncached":
+                raise subprocess.CalledProcessError(1, args)
+            if args[3] == "/usr/sbin/installer":
+                self.packagekit(args[4:])
+            else:
+                assert args[3] == str(self.guard)
+                self.guard_command(*args[4:])
+        return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+
+
+@pytest.fixture
+def package_host(sandbox, monkeypatch, capsys):
+    host = PackageHost(sandbox, capsys)
+    monkeypatch.setattr(installer, "INSTALL_GUARD", host.guard)
+    monkeypatch.setattr(installer, "STANDARD_CASKS", (host.cask, host.root / "other-prefix/nightr"))
+    monkeypatch.setattr(installer, "Path", lambda path: host.root / "link" if path == "/usr/local/bin/nightr" else Path(path))
+    monkeypatch.setattr(installer.tempfile, "tempdir", str(host.root))
+    monkeypatch.setattr(installer.shutil, "which", lambda name: host.brew if name == "brew" else None)
+    monkeypatch.setattr(installer.sys, "stdin", SimpleNamespace(isatty=lambda: host.tty))
+    monkeypatch.setattr(installer.subprocess, "run", host.command)
+    monkeypatch.setattr(installer, "global_installation_lock", host.machine_lock)
+    monkeypatch.setattr(installer, "mounted_dmg", host.mounted)
+    monkeypatch.setattr(installer, "download", host.download)
+
+    # Preserve real device/inode and mode checks, with synthetic ownership for
+    # the signed payload and (on root-run CI) a non-root invoking account.
+    stat, fstat, lstat = Path.stat, os.fstat, Path.lstat
+    def owned(info, uid):
+        return os.stat_result((*info[:4], uid, *info[5:]))
+    if os.getuid() == 0:
+        monkeypatch.setattr(installer.os, "getuid", lambda: 501)
+        monkeypatch.setattr(installer.os, "geteuid", lambda: 501)
+        monkeypatch.setattr(Path, "stat", lambda path, *a, **kw: owned(stat(path, *a, **kw), 501))
+        monkeypatch.setattr(installer.os, "fstat", lambda fd: owned(fstat(fd), 501))
+    def root_metadata(path, *args, **kwargs):
+        if path in host.guard.parents:
+            return SimpleNamespace(st_uid=0, st_mode=0o040755)
+        info = lstat(path, *args, **kwargs)
+        if path in (host.guard, host.app) or host.app in path.parents:
+            return owned(info, 0)
+        return info
+    monkeypatch.setattr(Path, "lstat", root_metadata)
+    return host
+
+
+@pytest.mark.parametrize("owner", ["direct", "homebrew"])
+def test_reinstall_repairs_exact_signed_version(package_host, owner):
+    host = package_host
+    host.seed(owner)
+    before = host.installed_at
+    result, progress = host.invoke("reinstall")
+    assert result == installer.read_record() == host.record
+    assert "Verified the signed 0.1.0" in progress
+    assert host.events == ["authorize", "prepare-update", "install", "finish", "finish-update"]
+    assert host.installed_at > before and not host.request.exists()
+    assert host.downloads == ["https://github.com/agenthangar/nightr/releases/download/v0.1.0/nightr-release.json"]
+    if owner == "homebrew":
+        assert (host.receipt.read_bytes(), host.recipe.read_bytes()) == host.original_cask
+        assert not host.cache.exists()
+    else:
+        assert host.cache.read_bytes() == host.payload
+
+
+@pytest.mark.parametrize("answer", ["yes", "no"])
+def test_reinstall_confirms_unrecorded_direct_owner(package_host, monkeypatch, answer):
+    host = package_host
+    host.seed("direct")
+    (host.state / "installation.json").unlink()
+    host.cache.unlink()
+    monkeypatch.setattr(installer.shutil, "which", lambda _: None)
+    result, progress = host.invoke("reinstall", answer=answer + "\n", status=int(answer == "no"))
+    assert "install Nightr directly" in progress
+    if answer == "no":
+        assert "Cancelled" in result["error"] and host.events == ["consent"]
+        assert not host.downloads and installer.read_record() is None
+    else:
+        assert result == host.record and host.cache.read_bytes() == host.payload
+        assert host.downloads[-1] == host.release["asset"]["url"]
+        assert host.events[:3] == ["consent", "authorize", "prepare-update"]
+
+
+@pytest.mark.parametrize("defect", ["newer-tap", "brew-image", "direct-image", "signature", "release", "checksum"])
+def test_reinstall_rejects_unverified_source(package_host, defect):
+    host = package_host
+    host.seed("homebrew" if defect in ("newer-tap", "brew-image") else "direct")
+    if defect == "newer-tap":
+        host.tap = host.tap.replace("0.1.0", "0.1.1")
+    elif defect in ("brew-image", "direct-image"):
+        host.payload = b"x" * len(host.payload)
+        if defect == "direct-image":
+            host.cache.write_bytes(host.payload)
+    elif defect == "release":
+        host.release = manifest("0.1.1")
+    elif defect == "checksum":
+        host.release["asset"]["sha256"] = "e" * 64
+    else:
+        host.fault = defect
+    result, _ = host.invoke("reinstall", status=1)
+    reason = {"release": "disagree", "signature": "signature"}.get(defect, "checksum")
+    assert reason in result["error"].lower()
+    assert not host.events and not host.request.exists() and installer.read_record() == host.record
+    if defect == "newer-tap":
+        assert not host.brew_image.exists()
+
+
+@pytest.mark.parametrize("owner", ["direct", "homebrew"])
+@pytest.mark.parametrize("action", ["reinstall", "uninstall"])
+def test_package_guides_stale_version_to_verified_refresh(package_host, monkeypatch, action, owner):
+    host = package_host
+    host.seed(owner)
+    stale = installer.write_record(owner, "0.0.9", host.record["teamID"])
+    result, _ = host.invoke(action, status=1)
+    assert not host.events and not host.downloads and not host.locks
+    assert installer.read_record() == stale
+    assert "0.0.9" in result["error"] and "0.1.0" in result["error"]
+    # Exercise the recommended public command's installer entry point. The
+    # current release already matches the signed package on disk.
+    monkeypatch.setattr(installer, "latest_manifest", lambda _: host.release)
+    if owner == "direct":
+        assert "nightr setup --direct-updates" in result["error"]
+        refreshed, _ = host.invoke("adopt-direct")
+    else:
+        assert "nightr update" in result["error"] and "may upgrade" in result["error"]
+        assert "--direct-updates" not in result["error"]
+        refreshed, _ = host.invoke("update")
+    assert refreshed == installer.read_record() == host.record
+    assert not host.events and not host.request.exists()
+
+
+@pytest.mark.parametrize("case", ["missing", "no-tty", "conflict", "other-prefix", "receipt-version", "unsafe-recipe",
+                                  "marker", "denied", "uncached", "changed-during-approval", "team", "downgrade"])
+@pytest.mark.parametrize("action", ["reinstall", "uninstall"])
+def test_package_refuses_before_protection_changes(package_host, action, case):
+    host = package_host
+    host.seed("direct" if case == "conflict" else "homebrew")
+    if case == "missing":
+        host.app.rename(host.root / "absent.app")
+    elif case == "no-tty":
+        host.tty = False
+    elif case == "conflict":
+        cask_receipt(host.caskroom, "0.1.0")
+    elif case == "team":
+        host.record = installer.write_record("homebrew", "0.0.9", "OTHER12345")
+    elif case == "downgrade":
+        host.record = installer.write_record("homebrew", "0.1.1", host.record["teamID"])
+    elif case == "other-prefix":
+        installer.STANDARD_CASKS[1].mkdir(parents=True)
+    elif case == "unsafe-recipe":
+        host.recipe.write_text('{"artifacts":[{"uninstall":[{"quit":"ai.nightr.app"}]}]}')
+    elif case == "marker":
+        installer.ROOT_MARKER.with_name("uninstall-transaction.json").write_text("staged")
+    else:
+        host.fault = "authorize" if case == "denied" else case
+    approval = case in ("denied", "uncached", "changed-during-approval")
+    answer = "yes\n" if approval and action == "uninstall" else None
+    result, progress = host.invoke(action, answer=answer, status=1)
+    reason = {"missing": "not installed", "no-tty": "interactive", "conflict": "disagree",
+              "other-prefix": "unresolved", "unsafe-recipe": "unreviewed", "marker": "incomplete",
+              "receipt-version": "receipt differs", "denied": "approval failed",
+              "uncached": "reuse administrator approval", "team": "disagree", "downgrade": "disagree",
+              "changed-during-approval": "installation changed"}[case]
+    assert reason in result["error"].lower()
+    if case == "uncached":
+        assert "administrator" in result["error"] and "sudo" in result["error"]
+        assert "private approval detail" not in result["error"] + progress
+        assert not host.locks and not (host.state / "runtime/stop.json").exists()
+    if case in ("conflict", "team", "downgrade"):
+        assert "--direct-updates" not in result["error"] and "nightr update" not in result["error"]
+    assert host.events == (["consent"] if answer else []) + (["authorize"] if approval else [])
+    assert not host.request.exists() and installer.read_record() == host.record
+    if case == "marker":
+        assert installer.ROOT_MARKER.with_name("uninstall-transaction.json").read_text() == "staged"
+
+
+@pytest.mark.parametrize("outcome", ["refused", "changed-on-refusal", "timeout", "pending", "verified-rollback",
+                                     "stale-time", "finish"])
+@pytest.mark.parametrize("owner", ["direct", "homebrew"])
+def test_reinstall_resumes_only_verified_payload(package_host, owner, outcome):
+    host = package_host
+    host.seed(owner)
+    host.fault = outcome
+    result, _ = host.invoke("reinstall", status=1)
+    expected = {
+        "refused": ["check-update-recovery", "finish-update"],
+        "changed-on-refusal": [],
+        "timeout": [],
+        "pending": ["rollback-ready"],
+        "verified-rollback": ["rollback-ready", "rollback", "finish", "finish-update"],
+        "stale-time": ["rollback-ready", "rollback"],
+        "finish": ["finish"],
+    }
+    assert host.events == ["authorize", "prepare-update", "install", *expected[outcome]]
+    assert installer.read_record() == host.record
+    if owner == "homebrew":
+        assert (host.receipt.read_bytes(), host.recipe.read_bytes()) == host.original_cask
+    if outcome == "verified-rollback":
+        assert "restored" in result["error"] and not host.request.exists()
+    elif outcome == "refused":
+        assert "before package replacement" in result["error"]
+        assert not host.request.exists()
+    elif outcome == "changed-on-refusal":
+        assert "installation changed" in result["error"]
+    else:
+        assert "stopped" in result["error"].lower() and "restored" not in result["error"]
+        if outcome != "timeout":
+            assert installer.ROOT_MARKER.exists() and host.request.exists()
+
+
+@pytest.mark.parametrize("fault", ["rollback-tamper", "receipt-swap", "commit-tamper"])
+def test_reinstall_rechecks_image_and_owner_before_rollback(package_host, fault):
+    host = package_host
+    host.seed("homebrew" if fault == "receipt-swap" else "direct")
+    host.fault = fault
+    result, _ = host.invoke("reinstall", status=1)
+    assert "could not roll back safely" in result["error"]
+    assert host.events == ["authorize", "prepare-update", "install", "rollback-ready"]
+    assert installer.ROOT_MARKER.exists() and installer.read_record() == host.record
+
+
+@pytest.mark.parametrize("reply", ["return", "no", "eof"])
+def test_uninstall_requires_affirmative_consent(package_host, reply):
+    host = package_host
+    host.seed("homebrew")
+    result, progress = host.invoke("uninstall", answer={"return": "\n", "no": "no\n", "eof": ""}[reply])
+    assert "credentials will be kept. [y/N]" in progress
+    assert result["removed"] is False and "Cancelled" in result["message"]
+    assert host.events == ["consent"] and not host.locks
+    assert host.app.exists() and host.receipt.exists() and installer.read_record() == host.record
+
+
+REMOVAL_EVENTS = ["consent", "authorize", "uninstall-check", "stop", "prepare-update", "close-for-removal",
+                  "uninstall-check-services", "unregister-services", "uninstall"]
+
+
+@pytest.mark.parametrize("owner", ["direct", "homebrew"])
+def test_uninstall_removes_only_confirmed_package(package_host, owner):
+    host = package_host
+    host.seed(owner)
+    image = host.root / "update.dmg"
+    image.write_bytes(b"staged update")
+    installer.write_pending(manifest("0.1.1"), image)
+    pending = installer.pending_directory()
+    host.cache.parent.mkdir(mode=0o700, exist_ok=True)
+    obsolete = host.cache.parent / "Nightr-0.0.9-universal.dmg"
+    obsolete.write_bytes(b"old rollback")
+    host.cache.write_bytes(host.payload)
+    removed = [host.cache, obsolete, pending / "manifest.json", pending / "Nightr.dmg"]
+    kept = [host.state / "runtime/state.json", host.config.with_name("network-security.json"),
+            pending / "notes", host.cache.parent / "personal.dmg"]
+    for path in kept:
+        path.write_bytes(b"preserve unrelated user data")
+    alias = host.cache.parent / "Nightr-0.1.2-universal.dmg"
+    alias.symlink_to(kept[0])
+    result, _ = host.invoke("uninstall", answer="Y\n")
+    assert result["removed"] and (result["owner"], result["version"]) == (owner, "0.1.0")
+    assert "Preferences and saved hotspot credentials kept" in result["message"]
+    assert ("brew install --cask agenthangar/tap/nightr" if owner == "homebrew" else "Nightr.pkg") in result["message"]
+    assert host.events == REMOVAL_EVENTS + (["brew-uninstall"] if owner == "homebrew" else [])
+    assert not host.app.exists() and not host.guard.exists() and not host.cask.exists()
+    assert installer.read_record() is None and not any(path.exists() for path in removed)
+    assert alias.is_symlink() and all(path.read_bytes() == b"preserve unrelated user data" for path in kept)
+    assert (host.state / "runtime/stop.json").read_text() == '"877dedda-245d-4c6c-83ab-f3932d3fc663"'
+
+
+@pytest.mark.parametrize("failure", [*REMOVAL_EVENTS[2:], "controller-lock", "marker", "pkg-receipt"])
+def test_uninstall_stops_at_failed_boundary(package_host, failure):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = failure
+    result, _ = host.invoke("uninstall", answer="yes\n", status=1)
+    if failure == "controller-lock":
+        assert "controller is running" in result["error"]
+        last = "prepare-update"
+    elif failure in ("marker", "pkg-receipt"):
+        assert ("incomplete" if failure == "marker" else "receipt") in result["error"]
+        last = "uninstall"
+    else:
+        assert host.guard.exists() and host.app.exists()
+        last = failure
+    assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index(last) + 1]
+    assert installer.read_record() == host.record and host.receipt.exists()
+
+
+def test_uninstall_clean_shutdown_refusal_keeps_off_and_services(package_host):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = "prepare-update"
+    host.failure_stderr = "nightr: controller did not record a clean shutdown\n"
+    result, _ = host.invoke("uninstall", answer="yes\n", status=1)
+    message = result["error"]
+    for guidance in ("clean shutdown", "open the lid", "nightr setup", "reopen Nightr", "protection Off", "nightr uninstall"):
+        assert guidance in message
+    assert "Command failed" not in message
+    assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index("prepare-update") + 1]
+    assert host.app.exists() and host.guard.exists() and host.receipt.exists()
+    assert installer.read_record() == host.record
+    assert (host.state / "runtime/stop.json").read_bytes() == b'"877dedda-245d-4c6c-83ab-f3932d3fc663"'
+
+
+@pytest.mark.parametrize("phase", ["stop", "prepare-update"])
+def test_uninstall_live_restoration_refusal_keeps_services_and_guides_retry(package_host, phase):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = phase
+    host.failure_stderr = "nightr: Unable to confirm power restoration: private fixture detail\n"
+    result, output = host.invoke("uninstall", answer="yes\n", status=1)
+    for guidance in ("power restoration", "open the lid", "nightr setup", "reopen Nightr", "protection Off", "nightr uninstall"):
+        assert guidance in result["error"]
+    assert "private fixture detail" not in output + result["error"]
+    assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index(phase) + 1]
+    assert host.app.exists() and host.guard.exists() and host.receipt.exists()
+    assert installer.read_record() == host.record
+
+
+@pytest.mark.parametrize("stderr", ["nightr: arbitrary child output\n", "nightr: controller did not record a clean shutdown",
+                                    "nightr: Unable to confirm power restoration: partial",
+                                    "nightr: Unable to confirm power restoration: one\nanother error\n"],
+                         ids=["unrelated", "partial", "partial-live", "combined"])
+def test_uninstall_preparation_preserves_unrelated_failures(package_host, stderr):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = "prepare-update"
+    host.failure_stderr = stderr
+    result, _ = host.invoke("uninstall", answer="yes\n", status=1)
+    assert "Command failed" in result["error"]
+    assert "nightr setup" not in result["error"]
+    assert "arbitrary child output" not in result["error"]
+    assert host.events == REMOVAL_EVENTS[:REMOVAL_EVENTS.index("prepare-update") + 1]
+    assert host.app.exists() and host.guard.exists() and host.receipt.exists()
+    assert installer.read_record() == host.record
+
+
+@pytest.mark.parametrize("failure", ["changed-tab", "changed-recipe", "changed-prefix", "changed-tap", "pinned", "brew-uninstall"])
+def test_uninstall_rechecks_homebrew_after_guard(package_host, failure):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = failure
+    result, _ = host.invoke("uninstall", answer="yes\n", status=1)
+    assert "Nightr was removed" in result["error"] and "Homebrew" in result["error"]
+    assert host.events == REMOVAL_EVENTS + (["brew-uninstall"] if failure in ("pinned", "brew-uninstall") else [])
+    assert not host.app.exists() and not host.guard.exists()
+    assert host.receipt.exists() and installer.read_record() is None
+
+
+def test_uninstall_keeps_superseding_owner_after_guard(package_host):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = "changed-owner"
+    result, _ = host.invoke("uninstall", answer="yes\n", status=1)
+    assert "owner changed" in result["error"] and host.events == REMOVAL_EVENTS
+    assert installer.read_record()["version"] == "0.1.1"
+    assert (host.receipt.read_bytes(), host.recipe.read_bytes()) == host.original_cask
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancel", "newer", "unreviewed"])
+def test_interrupted_homebrew_removal_through_fresh_install(package_host, outcome):
+    host = package_host
+    host.seed("homebrew")
+    host.fault = "after-staging"
+    _, progress = host.invoke("uninstall", answer="yes\n", status=1)
+    assert host.events == REMOVAL_EVENTS and not host.app.exists()
+    stop = host.state / "runtime/stop.json"
+    saved_stop = stop.read_bytes()
+    assert saved_stop and host.guard.exists()
+    # Standalone guard recovery can finish only the machine transaction.
+    # Simulate the fixed-path effects without calling sudo or a real guard.
+    marker = installer.ROOT_MARKER.with_name("uninstall-transaction.json")
+    assert marker.read_text() == "authorized"
+    (host.root / "removed.app").rename(host.root / "discarded-staging")
+    host.guard.unlink()
+    marker.unlink()
+    host.fault = None
+    host.events.clear()
+    host.locks.clear()
+    with pytest.raises(installer.InstallError) as blocked:
+        installer.perform("install", host.release, host.root, homebrew_only=True)
+    assert installer.read_record() == host.record and not host.events
+    assert (host.receipt.read_bytes(), host.recipe.read_bytes()) == host.original_cask
+    for guidance in (progress, str(blocked.value)):
+        assert "0.1.0" in guidance and "Nightr.pkg" in guidance and "nightr uninstall" in guidance
+
+    host.restore_signed_package()
+    assert stop.read_bytes() == saved_stop and installer.read_record() == host.record
+    if outcome == "newer":
+        host.receipt.write_text(host.receipt.read_text().replace("0.1.0", "0.1.1"))
+    if outcome == "unreviewed":
+        host.recipe.write_text('{"artifacts":[{"uninstall":[{"quit":"ai.nightr.app"}]}]}')
+    receipts = host.receipt.read_bytes(), host.recipe.read_bytes()
+    if outcome in ("newer", "unreviewed"):
+        result, _ = host.invoke("uninstall", status=1)
+        assert ("version" if outcome == "newer" else "unreviewed") in result["error"].lower()
+        assert not host.events
+    else:
+        result, prompt = host.invoke("uninstall", answer="\n" if outcome == "cancel" else "yes\n")
+        assert "0.1.0 · Homebrew" in prompt
+        assert result["removed"] == (outcome == "complete")
+    if outcome != "complete":
+        assert host.app.exists() and host.guard.exists() and installer.read_record() == host.record
+        assert (host.receipt.read_bytes(), host.recipe.read_bytes()) == receipts
+        assert stop.read_bytes() == saved_stop
+        return
+    assert host.events == REMOVAL_EVENTS + ["brew-uninstall"]
+    assert not host.cask.exists() and installer.read_record() is None
+    host.events.clear()
+    host.locks.clear()
+    off = stop.read_bytes()
+    installed = installer.perform("install", host.release, host.root, global_lock_held=False, homebrew_only=True)
+    assert host.events == ["brew-install"] and installed == installer.read_record() == host.record
+    assert host.app.exists() and host.guard.exists() and host.receipt.exists()
+    assert off and stop.read_bytes() == off and host.config.read_bytes() == host.preferences
 
 
 def test_explicit_direct_claim_preserves_known_homebrew_owner(sandbox, monkeypatch):
@@ -1040,7 +2026,8 @@ def test_adoption_of_older_release_binds_receipt_and_published_version(sandbox, 
 
 
 @pytest.mark.parametrize("query", ["installed", "unreadable"])
-def test_missing_brew_never_discards_receipt_evidence(monkeypatch, query):
+def test_missing_brew_never_discards_receipt_evidence(tmp_path, monkeypatch, query):
+    monkeypatch.setattr(installer, "STANDARD_CASKS", (tmp_path / "opt/Caskroom/nightr", tmp_path / "local/Caskroom/nightr"))
     monkeypatch.setattr(installer.shutil, "which", lambda _: None)
     def receipt(path):
         if query == "unreadable": raise PermissionError("receipt unreadable")
@@ -1079,35 +2066,47 @@ def test_receipt_verification_includes_root_guard_and_matching_app_version(sandb
     with pytest.raises(installer.InstallError, match="receipt differs"): installer.verify_installed_receipt("ABCDE12345")
 
 
-@pytest.mark.parametrize("outcome", ["failure", "interrupt", "marker", "receipt", "old version"])
-def test_brew_every_exit_reacquires_and_verifies_before_adoption(sandbox, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["failure", "interrupt", "timeout", "signal", "shell signal", "marker", "receipt",
+                                     "other-prefix", "old version", "third version"])
+def test_brew_every_exit_reacquires_and_verifies_before_adoption(sandbox, cask_prefixes, monkeypatch, outcome):
     events = []
+    monkeypatch.setattr(installer.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(installer, "verified_homebrew_contract", lambda *args: "/brew")
     monkeypatch.setattr(installer, "coordinate", lambda action: events.append(action))
     monkeypatch.setattr(installer, "global_installation_lock", lambda **kwargs: contextlib.nullcontext(True))
     handle = installer.PackageLockHandle(-1, installer.GLOBAL_LOCK)
     monkeypatch.setattr(handle, "release", lambda: events.append("released"))
     monkeypatch.setattr(handle, "acquire", lambda: events.append("reacquired"))
-    def execute(*args, **kwargs):
+    def execute(command, **kwargs):
+        if command == ["/usr/bin/sudo", "-v"]: return
+        assert command == ["/brew", "upgrade", "--cask", "agenthangar/tap/nightr"]
         events.append("brew")
-        if outcome == "failure": raise installer.InstallError("brew failed")
+        if outcome != "receipt":
+            cask_receipt(cask_prefixes.selected.parent, installed)
+        if outcome == "other-prefix":
+            cask_prefixes.standards[1].mkdir(parents=True)
+        if outcome == "failure": raise subprocess.CalledProcessError(1, command)
+        if outcome == "timeout": raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if outcome == "signal": raise subprocess.CalledProcessError(-15, command)
+        if outcome == "shell signal": raise subprocess.CalledProcessError(130, command)
         if outcome == "interrupt": raise KeyboardInterrupt
     def marker():
         events.append("marker checked")
         if outcome == "marker": raise installer.InstallError("pending transaction")
-    monkeypatch.setattr(installer, "run_passthrough", execute)
+    monkeypatch.setattr(installer.subprocess, "run", execute)
     monkeypatch.setattr(installer, "assert_no_marker", marker)
-    monkeypatch.setattr(installer, "verify_installed_receipt", lambda team: "0.1.0" if outcome == "old version" else "0.1.1")
-    def verify_cask(*args):
-        if outcome == "receipt": raise installer.InstallError("invalid cask receipt")
-    monkeypatch.setattr(installer, "verify_homebrew_receipt", verify_cask)
+    installed = "0.1.0" if outcome in ("old version", "timeout", "signal") else "0.1.1"
+    if outcome == "third version": installed = "0.1.2"
+    monkeypatch.setattr(installer, "verify_installed_receipt", lambda team: installed)
     post = []
-    with pytest.raises(installer.InstallError):
-        installer.brew_transaction("update", manifest("0.1.1"), handle, post, True)
+    with pytest.raises(installer.InstallError, match="ambiguous" if outcome == "other-prefix" else None):
+        installer.brew_transaction("update", manifest("0.1.1"), handle, post, manifest("0.1.0"))
     assert events[:5] == ["prepare-update", "released", "brew", "reacquired", "marker checked"]
-    if outcome in ("marker", "receipt", "interrupt"): assert post == []
-    else: assert post == ["finish-update"]
-    if outcome in ("marker", "receipt"): assert installer.read_record() is None
+    if outcome in ("marker", "receipt", "other-prefix", "interrupt", "timeout", "signal", "shell signal", "third version"):
+        assert post == []
+        assert installer.read_record() is None
+    else:
+        assert post == ["finish-update"]
 
 
 @pytest.mark.parametrize("owner,receipt", [("direct", "valid"), ("direct", "wrong"), ("direct", "wrong manifest"), ("homebrew", "valid"), ("homebrew", "missing")])
@@ -1205,7 +2204,9 @@ def test_first_install_failure_leaves_no_owner_and_cannot_resume(sandbox, monkey
 def test_installer_failure_is_reported_without_swallowing_timeout(monkeypatch):
     monkeypatch.setattr(installer.os, "geteuid", lambda: 0)
     monkeypatch.setattr(installer.subprocess, "run", lambda *args, **kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired("installer", 180)))
-    with pytest.raises(installer.InstallError, match="installation failed"): installer.install_pkg(Path("/Volumes/image/Nightr.pkg"))
+    with pytest.raises(installer.CommandInterrupted, match="timed out") as interrupted:
+        installer.install_pkg(Path("/Volumes/image/Nightr.pkg"))
+    assert isinstance(interrupted.value.__cause__, subprocess.TimeoutExpired)
 
 
 def test_controller_coordination_invokes_only_fixed_installed_cli(sandbox, monkeypatch):
@@ -1213,6 +2214,13 @@ def test_controller_coordination_invokes_only_fixed_installed_cli(sandbox, monke
     monkeypatch.setattr(installer, "run", lambda args, **kwargs: calls.append((args, kwargs)))
     installer.coordinate("prepare-update")
     assert calls == [([sandbox.app / "Contents/MacOS/nightr-native", "package", "prepare-update"], {"timeout": 30})]
+    installer.coordinate("finish-update")
+    command, options = calls[1]
+    assert command == [sandbox.app / "Contents/MacOS/nightr-native", "package", "finish-update"]
+    # A slow first status can be followed by the full readiness loop, a
+    # final managed reply and visible recovery (including old-app shutdown).
+    assert 28 + 11 + 15 + 11 + 5 + 2 * 2 < options["timeout"] <= 90
+    assert options["env_updates"] == {"NIGHTR_FINISH_UPDATE_SECONDS": str(options["timeout"])}
 
 
 @pytest.mark.parametrize("action,variant", [("adopt-homebrew", "valid"), ("adopt-homebrew", "unavailable"), ("adopt-homebrew", "no receipt"), ("adopt-homebrew", "direct owner"), ("check", "not macOS"), ("install", "resume failure")])

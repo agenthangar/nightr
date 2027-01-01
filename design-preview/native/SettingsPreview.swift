@@ -9,7 +9,8 @@ private struct PreviewSettings: View {
     @State private var draft: NightrCore.Settings
     @State private var notifications: Bool
     @State private var chooser = false
-    @State private var forced = false
+    @State private var feedback: GUIControllerFeedback
+    private var forced: Bool { feedback.status?.forceMode == true }
     @StateObject private var numbers = NumericDrafts()
     @State private var saved = false
     @State private var automaticUpdates: Bool
@@ -22,7 +23,9 @@ private struct PreviewSettings: View {
         self.session = session
         _tab = State(initialValue: NightrSettingsSection(rawValue: session["tab"] as? String ?? "") ?? .general)
         _draft = State(initialValue: Self.settings(session["draft"]))
-        _forced = State(initialValue: session["force"] as? Bool ?? true)
+        var observation = GUIControllerFeedback()
+        observation.observe(.init(status: Self.status(session)))
+        _feedback = State(initialValue: observation)
         _notifications = State(initialValue: session["notifications"] as? Bool ?? true)
         _automaticUpdates = State(initialValue: session["automaticUpdates"] as? Bool ?? true)
     }
@@ -30,6 +33,25 @@ private struct PreviewSettings: View {
     private static func settings(_ data: Any?) -> NightrCore.Settings {
         if let data = data as? Data, let value = try? JSONDecoder().decode(NightrCore.Settings.self, from: data) { return value }
         return NightrCore.Settings()
+    }
+
+    private static func status(_ session: NSMutableDictionary) -> ControllerStatus {
+        var status = ControllerStatus(engine: MonitorEngine())
+        status.forceMode = session["force"] as? Bool ?? true
+        status.state.powerOwnershipResetRequired = session["requiresStart"] as? Bool
+        status.state.desiredEnabled = status.state.powerOwnershipResetRequired != true
+        status.state.pause = status.state.desiredEnabled ? nil : .stopped
+        return status
+    }
+
+    private func setForceMode(_ enabled: Bool) {
+        if enabled, session["requiresStart"] as? Bool == true {
+            feedback.complete(.beginForce, .init(status: Self.status(session), error: "Choose Start to restore protection before using Force mode."))
+            return
+        }
+        session["force"] = enabled
+        feedback.complete(enabled ? .beginForce : .endForce, .init(status: Self.status(session)))
+        NotificationCenter.default.post(name: .previewForceChanged, object: session)
     }
 
     private var access: PreviewNetworkAccess { PreviewNetworkAccess(session: session) }
@@ -41,11 +63,8 @@ private struct PreviewSettings: View {
             ScrollView {
                 CompactSettingsForm(draft: $draft, section: tab, notifications: $notifications,
                                     notificationsReady: true, condition: condition,
-                                    internet: forced ? "Checks paused" : "Connected", mode: HotspotJoinMode(rawValue: session["joinMode"] as? String ?? "Automatic") ?? .unknown, forceMode: forced, setForceMode: { enabled in
-                    session["force"] = enabled
-                    forced = enabled
-                    NotificationCenter.default.post(name: .previewForceChanged, object: session)
-                }, updates: updates, automaticUpdates: $automaticUpdates, updateAction: {
+                                    internet: forced ? "Checks paused" : "Connected", mode: HotspotJoinMode(rawValue: session["joinMode"] as? String ?? "Automatic") ?? .unknown,
+                                    feedback: feedback, setForceMode: setForceMode, updates: updates, automaticUpdates: $automaticUpdates, updateAction: {
                     if updates.phase.readyVersion != nil { simulateInstall = true }
                     else if updates.version == "0.1.0" { updates.phase = .ready("0.1.1") }
                 }) {
@@ -101,7 +120,7 @@ private struct PreviewSettings: View {
             tab = destination.flatMap(NightrSettingsSection.init(rawValue:)) ?? .general
         }
         .onReceive(NotificationCenter.default.publisher(for: .previewStateChanged)) { _ in
-            forced = session["force"] as? Bool ?? true
+            feedback.observe(.init(status: Self.status(session)))
         }
         .sheet(isPresented: $chooser) {
             NetworkChooser(configured: draft.hotspotSSID, pending: access.pending(for: draft.hotspotSSID),

@@ -18,6 +18,15 @@ spec.loader.exec_module(hotspot)
 PASSWORD = " fake-password-with-spaces "
 
 
+@pytest.fixture(autouse=True)
+def unmeasured_children(monkeypatch):
+    # Keep the parent under coverage. The synthetic commands and timed fork
+    # fixture need the same startup budget as standalone children.
+    for key in list(os.environ):
+        if key.startswith("COV_CORE_"):
+            monkeypatch.delenv(key)
+
+
 @pytest.fixture
 def commands(tmp_path, monkeypatch):
     log = tmp_path / "commands.jsonl"

@@ -10,11 +10,24 @@ final class Peer: NSObject, NightrPowerXPC {
     let uid: UInt32
     let engine: PowerLeaseEngine
     let queue: DispatchQueue
+    private static let registrationBuild = ProcessInfo.processInfo.environment["NIGHTR_SERVICE_BUILD"]
     init(uid: UInt32, engine: PowerLeaseEngine, queue: DispatchQueue) {
         self.uid = uid; self.engine = engine; self.queue = queue; identity = UUID()
     }
     func acquire(_ threshold: Int, reply: @escaping (String?, String?) -> Void) {
-        queue.async { do { reply(try self.engine.acquire(uid: self.uid, connection: self.identity, batteryThreshold: threshold).generation.uuidString, nil) } catch { reply(nil, String(describing: error)) } }
+        // 0.1.5 can inspect status and finish cleanup, but cannot authorize
+        // a new hold after the registration has been replaced.
+        reply(nil, String(describing: PowerError.incompatibleService))
+    }
+    func acquireV2(_ threshold: Int, expectedBuild: String, observation: String?, reply: @escaping (String?, String?) -> Void) {
+        queue.async {
+            do {
+                let acknowledgingReset = try PowerServiceBuild.authorize(expectedBuild: expectedBuild,
+                    registrationBuild: Self.registrationBuild, observation: observation)
+                let token = try self.engine.acquire(uid: self.uid, connection: self.identity, batteryThreshold: threshold, acknowledgingReset: acknowledgingReset)
+                reply(token.generation.uuidString, nil)
+            } catch { reply(nil, String(describing: error)) }
+        }
     }
     private func token(_ generation: String) throws -> LeaseIdentity {
         guard let id = UUID(uuidString: generation) else { throw PowerError.staleLease }
@@ -28,8 +41,7 @@ final class Peer: NSObject, NightrPowerXPC {
     }
     func status(reply: @escaping (String) -> Void) {
         queue.async {
-            // Status never renews a lease or changes a power setting.
-            let value = PowerReply(active: self.engine.activeLease != nil, restorationBlocked: self.engine.restorationBlocked)
+            let value = self.engine.status(uid: self.uid).serviceStatus(registrationBuild: Self.registrationBuild)
             reply(String(data: (try? JSONEncoder().encode(value)) ?? Data(), encoding: .utf8) ?? "{}")
         }
     }
@@ -93,7 +105,19 @@ do {
     let journal = try SecureJournal()
     let globalLock = try journal.lock()
     let engine = PowerLeaseEngine(backend: SystemPower(), journal: journal, now: continuousSeconds)
-    try engine.recover()
+    while true {
+        do {
+            try autoreleasepool { try engine.recover() }
+            break
+        } catch PowerError.invalidJournal {
+            throw PowerError.invalidJournal
+        } catch {
+            // Keep the lock and any in-memory observation until recovery
+            // succeeds. Launchd can still terminate us with the default signal
+            // handling. No listener exists during these startup retries.
+            Thread.sleep(forTimeInterval: 1)
+        }
+    }
     let delegate = try Listener(engine: engine, teamID: team)
     let listener = NSXPCListener(machServiceName: "ai.nightr.powerhelper")
     listener.delegate = delegate

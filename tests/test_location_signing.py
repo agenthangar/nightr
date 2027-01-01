@@ -30,7 +30,7 @@ def app(tmp_path, universal_binary):
     macos = bundle / 'Contents/MacOS'
     macos.mkdir(parents=True)
     shutil.copy2(universal_binary, macos / 'NightrApp')
-    build_release.write_app_info(bundle, '0.1.0', 'TESTTEAM00', 'fixture')
+    build_release.write_app_info(bundle, '0.1.0', 'TESTTEAM00', 'fixture', 'nightr-v2-' + 'a' * 32)
     return bundle
 
 

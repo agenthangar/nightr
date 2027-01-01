@@ -3,15 +3,6 @@ import Foundation
 import NightrCore
 @testable import NightrController
 
-private extension ControllerService {
-    // A synchronous actor-isolated disk read cannot interleave with persist().
-    // Reading outside the actor can observe an old inode after atomic rename
-    // unlinks it, which correctly fails StateJournal's single-link safety check.
-    func persistedStateForTest(directory: URL) throws -> ControllerState {
-        try StateJournal.load(directory: directory)
-    }
-}
-
 private actor ForegroundPlatform: ControllerPlatform {
     var releases = 0
     func acquireProtection(settings: Settings) async throws {}
@@ -77,7 +68,7 @@ final class ForegroundTests: XCTestCase {
         let client = ControllerClient(runtimeDirectory: runtime)
         do {
             _ = try signal.startIfPending {
-                let accepted = try client.request(.init(command: .start))
+                let accepted = try client.request(.init(command: .start, startIntent: client.startIntent()))
                 XCTAssertTrue(accepted.status!.state.desiredEnabled)
                 // Fault injection at the transport boundary: the owner accepted
                 // and persisted Start, but the foreground caller lost the reply.
@@ -112,13 +103,15 @@ final class ForegroundTests: XCTestCase {
         let offline = HandoffAttempts()
         for response in [ControllerResponse(error: "journal failed"), ControllerResponse(), ControllerResponse(status: .init(engine: enabledEngine()))] {
             do {
-                _ = try await StopRecovery.confirm(send: { response }, offline: { _ = offline.next() })
+                _ = try await StopRecovery.confirm(send: { response }, offline: { _ = offline.next(); return nil },
+                                                   pause: { XCTFail("do not retry an application error or invalid reply") })
                 XCTFail("must fail without a durable Off confirmation")
             } catch {}
         }
         XCTAssertEqual(offline.value, 0)
         do {
-            _ = try await StopRecovery.confirm(send: { throw IPCError.invalid("unsafe endpoint") }, offline: { _ = offline.next() })
+            _ = try await StopRecovery.confirm(send: { throw IPCError.invalid("unsafe endpoint") }, offline: { _ = offline.next(); return nil },
+                                               pause: { XCTFail("do not retry an unsafe endpoint") })
             XCTFail("unsafe endpoint must not invoke offline mutation")
         } catch {}
         XCTAssertEqual(offline.value, 0)
@@ -146,11 +139,12 @@ final class ForegroundTests: XCTestCase {
         let store = SettingsStore(url: root.appendingPathComponent("config.json"))
         let original = try ControllerService(platform: ForegroundPlatform(), settingsStore: store, runtimeDirectory: runtime)
         try await original.start()
-        _ = await original.request(.init(command: .start))
+        let client = ControllerClient(runtimeDirectory: runtime)
+        _ = try await original.request(.init(command: .start, startIntent: client.startIntent()))
         await original.shutdown(preserveIntent: true)
         let replacement = try ControllerService(platform: ForegroundPlatform(), settingsStore: store, runtimeDirectory: runtime)
         try await replacement.start()
-        _ = await replacement.request(.init(command: .start))
+        _ = try await replacement.request(.init(command: .start, startIntent: client.startIntent()))
         let stopped = try await StopRecovery.stop(runtimeDirectory: runtime)
         await original.shutdown(preserveIntent: true)
         XCTAssertFalse(stopped!.state.desiredEnabled)
@@ -169,7 +163,8 @@ final class ForegroundTests: XCTestCase {
         let platform = ForegroundPlatform()
         let service = try ControllerService(platform: platform, settingsStore: .init(url: root.appendingPathComponent("config.json")), runtimeDirectory: runtime)
         try await service.start()
-        _ = await service.request(.init(command: .start))
+        let intent = try ControllerClient(runtimeDirectory: runtime).startIntent()
+        _ = await service.request(.init(command: .start, startIntent: intent))
         let persistedStart = try await service.persistedStateForTest(directory: runtime)
         XCTAssertTrue(persistedStart.desiredEnabled)
         // Move the whole parent aside before obstructing it. A background tick

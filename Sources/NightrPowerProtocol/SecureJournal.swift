@@ -29,8 +29,30 @@ public final class SecureJournal: JournalStore {
         }
         return fd // Held for the daemon lifetime.
     }
-    public func load() throws -> PowerJournal? {
-        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    public func load() throws -> PowerJournal? { try load(PowerJournal.self, named: name) }
+    public func save(_ journal: PowerJournal) throws { try save(journal, named: name) }
+    public func clear() throws {
+        try remove(PowerJournal.self, named: name)
+        try syncDirectory(operation: "clear journal")
+    }
+
+    public func loadOwnershipReset(uid: UInt32) throws -> UUID? {
+        try load(UUID.self, named: resetName(uid))
+    }
+    public func saveOwnershipReset(_ observation: UUID, uid: UInt32) throws {
+        try save(observation, named: resetName(uid))
+    }
+    public func clearOwnershipReset(uid: UInt32) throws {
+        try remove(UUID.self, named: resetName(uid))
+        // The grant is already verified and recorded. After publication it
+        // must succeed; a failed sync can only bring back the older consent
+        // requirement on restart.
+        try? syncDirectory(operation: "clear reset")
+    }
+    private func resetName(_ uid: UInt32) -> String { "reset-\(uid).json" }
+
+    private func load<Record: Decodable>(_ type: Record.Type, named name: String) throws -> Record? {
+        let fd = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 && errno == ENOENT { return nil }
         guard fd >= 0 else { throw JournalFailure(operation: "open journal") }
         defer { close(fd) }
@@ -41,25 +63,34 @@ public final class SecureJournal: JournalStore {
         var bytes = [UInt8](repeating: 0, count: Int(s.st_size))
         let size = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         guard size == bytes.count else { throw JournalFailure(operation: "read journal") }
-        return try JSONDecoder().decode(PowerJournal.self, from: Data(bytes))
+        return try JSONDecoder().decode(type, from: Data(bytes))
     }
-    public func save(_ journal: PowerJournal) throws {
+    private func save<Record: Codable & Equatable>(_ record: Record, named name: String) throws {
         // Validate any existing record, including links, before replacing it.
-        _ = try load()
+        if try load(Record.self, named: name) == record {
+            // A prior rename may have published before directory sync failed.
+            // Its data was synced before rename; retry just the metadata commit.
+            try syncDirectory(operation: "persist journal")
+            return
+        }
         let temporary = ".lease-" + UUID().uuidString
         let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw JournalFailure(operation: "create journal") }
         defer { close(fd); unlinkat(directory, temporary, 0) }
-        let data = try JSONEncoder().encode(journal)
+        let data = try JSONEncoder().encode(record)
         let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
         guard written == data.count, fsync(fd) == 0,
-              renameat(directory, temporary, directory, name) == 0, fsync(directory) == 0
+              renameat(directory, temporary, directory, name) == 0
         else { throw JournalFailure(operation: "persist journal") }
+        try syncDirectory(operation: "persist journal")
     }
-    public func clear() throws {
-        _ = try load()
-        guard unlinkat(directory, name, 0) == 0 || errno == ENOENT, fsync(directory) == 0
+    private func remove<Record: Decodable>(_ type: Record.Type, named name: String) throws {
+        _ = try load(type, named: name)
+        guard unlinkat(directory, name, 0) == 0 || errno == ENOENT
         else { throw JournalFailure(operation: "clear journal") }
+    }
+    private func syncDirectory(operation: String) throws {
+        guard fsync(directory) == 0 else { throw JournalFailure(operation: operation) }
     }
 }
 

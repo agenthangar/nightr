@@ -4,6 +4,7 @@ import Foundation
 import FoundationNetworking
 #endif
 import NightrCore
+@testable import NightrController
 @testable import NightrPlatform
 
 private func response(_ json: String, server: String? = nil, status: Int = 200) -> RuntimeHTTPResponse {
@@ -17,17 +18,95 @@ private final class Counter: @unchecked Sendable {
     func get() -> Int { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+private actor BlockedObservation {
+    let started = XCTestExpectation(description: "Observation started")
+    let cancelled = XCTestExpectation(description: "Observation cancelled")
+    let finished = Counter()
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func run() async {
+        await withTaskCancellationHandler {
+            started.fulfill()
+            if !released { await withCheckedContinuation { waiter = $0 } }
+        } onCancel: { [cancelled] in cancelled.fulfill() }
+        _ = finished.increment()
+    }
+
+    func release() {
+        released = true
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
+private actor WakeActivityFixture: ControllerActivitySampling {
+    let superseded = BlockedObservation()
+    let fresh = BlockedObservation()
+    private var snapshots = 0
+    private(set) var drains = 0
+
+    func snapshot(checkAgentActivity: Bool) async -> (AgentObservation, ActivityObservation) {
+        snapshots += 1
+        switch snapshots {
+        case 1: return (.idle, .init(gpuPercent: 42))
+        case 2:
+            // Model a sampler that still returns a value after cancellation.
+            await superseded.run()
+            return (.active, .init(gpuPercent: 57))
+        default:
+            if snapshots == 3 { await fresh.run() }
+            return (.active, .init(gpuPercent: 63))
+        }
+    }
+
+    func drain() { drains += 1 }
+}
+
+private actor SamplingFixture: ControllerPlatform {
+    nonisolated let activitySampler: (any ControllerActivitySampling)?
+    private let firstSample: BlockedObservation?
+    private var samples = 0
+    var releases = 0
+    private(set) var acquisitions = 0
+    init(_ sampler: (any ControllerActivitySampling)? = nil, firstSample: BlockedObservation? = nil) {
+        activitySampler = sampler
+        self.firstSample = firstSample
+    }
+    func sample() async -> MachineSample {
+        samples += 1
+        if samples == 1 { await firstSample?.run() }
+        var sample = MachineSample(batteryPercent: samples)
+        sample.displayAwake = false
+        return sample
+    }
+    func acquireProtection(settings: Settings) async throws { acquisitions += 1 }
+    func releaseProtection() async { releases += 1 }
+    func managedHelperReady() async -> Bool { true }
+    func verifyInternet(timeout: TimeInterval) async -> Bool { false }
+    func joinHotspot(ssid: String, timeout: TimeInterval) async -> JoinResult { .failed }
+}
+
 private final class SyntheticRuntimeProtocol: URLProtocol, @unchecked Sendable {
     enum Mode { case success, oversized, silent }
     private static let lock = NSLock()
     private static var mode: Mode = .success
     private static var captured: URLRequest?
-    static func configure(_ mode: Mode) { lock.lock(); self.mode = mode; captured = nil; lock.unlock() }
+    private static var stopExpectation: XCTestExpectation?
+    private var stopped: XCTestExpectation?
+    static func configure(_ mode: Mode, stopped: XCTestExpectation? = nil) {
+        lock.lock(); self.mode = mode; captured = nil; stopExpectation = stopped; lock.unlock()
+    }
     static func request() -> URLRequest? { lock.lock(); defer { lock.unlock() }; return captured }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        Self.lock.lock(); let mode = Self.mode; Self.captured = request; Self.lock.unlock()
+        Self.lock.lock()
+        let mode = Self.mode
+        stopped = Self.stopExpectation
+        Self.stopExpectation = nil
+        Self.captured = request
+        Self.lock.unlock()
         if mode == .silent { return }
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Server": "synthetic", "Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -35,7 +114,7 @@ private final class SyntheticRuntimeProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didLoad: bytes)
         client?.urlProtocolDidFinishLoading(self)
     }
-    override func stopLoading() {}
+    override func stopLoading() { stopped?.fulfill() }
 }
 
 final class ActivityTelemetryTests: XCTestCase {
@@ -243,9 +322,45 @@ final class ActivityTelemetryTests: XCTestCase {
         XCTAssertTrue(called)
     }
 
+    func testCancelledRuntimeRequestJoinsTransportBeforeReturning() async throws {
+        let stopped = expectation(description: "Synthetic request stopped")
+        SyntheticRuntimeProtocol.configure(.silent, stopped: stopped)
+        let delegates = OperationQueue()
+        delegates.maxConcurrentOperationCount = 1
+        let returned = Counter()
+        let pending = Task {
+            defer { _ = returned.increment() }
+            return try await RuntimeHTTPRequest(protocolClasses: [SyntheticRuntimeProtocol.self], delegateQueue: delegates)
+                .fetch(.ollamaVersion)
+        }
+        defer { delegates.isSuspended = false; pending.cancel() }
+        for _ in 0..<100 {
+            if SyntheticRuntimeProtocol.request() != nil { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertNotNil(SyntheticRuntimeProtocol.request())
+        // URLProtocol.stopLoading and the session callbacks can arrive in
+        // either order. Block the latter to test the owner's actual barrier.
+        delegates.isSuspended = true
+        pending.cancel()
+        for _ in 0..<100 {
+            if delegates.operationCount > 0 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertGreaterThan(delegates.operationCount, 0)
+        XCTAssertEqual(returned.get(), 0, "fetch returned with cancellation callbacks still pending")
+        delegates.isSuspended = false
+        do {
+            _ = try await pending.value
+            XCTFail("A cancelled request must not succeed")
+        } catch NativeOperationError.cancelled {}
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertEqual(returned.get(), 1)
+    }
+
     func testAgentStartsCheckingAndCoalescesHangingObservationWithoutBlocking() async {
         let gate = DispatchSemaphore(value: 0), calls = Counter()
-        let monitor = AgentActivityMonitor(probe: {
+        let monitor = AgentActivityMonitor(probe: { _ in
             _ = calls.increment(); gate.wait()
             return AgentProbe(processes: "200 1 /bin/zsh", assertions: "", network: "")
         })
@@ -281,7 +396,7 @@ final class ActivityTelemetryTests: XCTestCase {
 
     func testPausedAgentMonitorSkipsProbesAndDiscardsAnInflightResult() async {
         let calls = Counter(), gate = DispatchSemaphore(value: 0)
-        let monitor = AgentActivityMonitor(probe: {
+        let monitor = AgentActivityMonitor(probe: { _ in
             let first = calls.increment() == 1
             if first { gate.wait() }
             return AgentProbe(processes: "", assertions: first ? "pid 123(Claude): PreventSystemSleep named" : "", network: "")
@@ -304,7 +419,7 @@ final class ActivityTelemetryTests: XCTestCase {
 
     func testAgentFailedObservationDoesNotBecomeIdle() async {
         let calls = Counter()
-        let monitor = AgentActivityMonitor(probe: { _ = calls.increment(); return nil })
+        let monitor = AgentActivityMonitor(probe: { _ in _ = calls.increment(); return nil })
         let now = Date()
         _ = await monitor.snapshot(now: now)
         for _ in 0..<100 {
@@ -319,7 +434,7 @@ final class ActivityTelemetryTests: XCTestCase {
         let gate = DispatchSemaphore(value: 0), calls = Counter()
         let telemetry = ActivityTelemetry(runtimeObserver: LocalRuntimeObserver(fetch: { _ in throw NativeOperationError.unavailable }), metrics: {
             _ = calls.increment(); gate.wait(); return (nil, 42)
-        }, mlxIdentity: { false })
+        }, mlxIdentity: { _ in false })
         let now = Date(), start = Date()
         let first = await telemetry.snapshot(now: now)
         let second = await telemetry.snapshot(now: now.addingTimeInterval(5))
@@ -336,5 +451,302 @@ final class ActivityTelemetryTests: XCTestCase {
         let stale = await telemetry.snapshot(now: now.addingTimeInterval(16))
         XCTAssertNil(stale.gpuPercent)
         gate.signal()
+    }
+
+    func testMaintenanceWakeSuppressesStartupAndPeriodicProbesAndDrainsOnSleep() async throws {
+        let agent = BlockedObservation(), runtime = BlockedObservation()
+        let agentCalls = Counter(), runtimeCalls = Counter()
+        let agentRestarted = expectation(description: "fresh agent probe after wake")
+        let runtimeRestarted = expectation(description: "fresh runtime probe after wake")
+        let agents = AgentActivityMonitor { _ in
+            if agentCalls.increment() == 1 { await agent.run() }
+            else { agentRestarted.fulfill() }
+            return nil
+        }
+        let observer = LocalRuntimeObserver(fetch: { endpoint in
+            if case .ollamaVersion = endpoint {
+                if runtimeCalls.increment() == 1 { await runtime.run() }
+                else { runtimeRestarted.fulfill() }
+            }
+            throw NativeOperationError.unavailable
+        }, lmStudioProcesses: { nil })
+        let telemetry = ActivityTelemetry(runtimeObserver: observer, metrics: { (nil, 42) }, mlxIdentity: { _ in false })
+        let platform = SamplingFixture(ActivitySampler(agents: agents, telemetry: telemetry))
+        let controller = try samplingController(platform, pause: .maintenanceWake)
+        addTeardownBlock { await agent.release(); await runtime.release() }
+        try await controller.start(afterUpdate: true)
+        try await waitForPowerSample(2, controller: controller)
+        let paused = await controller.status()
+        XCTAssertTrue(paused.state.requiresNormalWake)
+        XCTAssertNil(paused.sample.agentObservation)
+        XCTAssertNil(paused.sample.activity)
+        XCTAssertEqual(agentCalls.get(), 0)
+        XCTAssertEqual(runtimeCalls.get(), 0)
+
+        await controller.send(.normalWake)
+        await fulfillment(of: [agent.started, runtime.started], timeout: 3)
+        await controller.send(.sleep)
+        await fulfillment(of: [agent.cancelled, runtime.cancelled], timeout: 2)
+        await controller.send(.maintenanceWake)
+        let dark = await controller.status()
+        XCTAssertFalse(dark.holding)
+        XCTAssertNil(dark.sample.agentObservation)
+        XCTAssertNil(dark.sample.activity)
+        try await waitForPowerSample((dark.sample.batteryPercent ?? 0) + 1, controller: controller)
+        let releases = await platform.releases
+        XCTAssertEqual(releases, 1, "release must not wait for blocked telemetry")
+        await agent.release()
+        await runtime.release()
+        try await waitForPowerSample((dark.sample.batteryPercent ?? 0) + 2, controller: controller)
+        XCTAssertEqual(agentCalls.get(), 1)
+        XCTAssertEqual(runtimeCalls.get(), 1)
+        await controller.send(.normalWake)
+        await fulfillment(of: [agentRestarted, runtimeRestarted], timeout: 3)
+        XCTAssertEqual(agentCalls.get(), 2)
+        XCTAssertEqual(runtimeCalls.get(), 2)
+    }
+
+    func testSleepWhileInitialPowerSampleIsBlockedDoesNotStartActivity() async throws {
+        let first = BlockedObservation(), probes = Counter()
+        let agents = AgentActivityMonitor { _ in _ = probes.increment(); return nil }
+        let observer = LocalRuntimeObserver(fetch: { _ in throw NativeOperationError.unavailable }, lmStudioProcesses: { nil })
+        let telemetry = ActivityTelemetry(runtimeObserver: observer, metrics: { _ = probes.increment(); return (nil, nil) },
+                                          mlxIdentity: { _ in false })
+        let platform = SamplingFixture(ActivitySampler(agents: agents, telemetry: telemetry), firstSample: first)
+        let controller = try samplingController(platform)
+        let starting = Task { try await controller.start(afterUpdate: true) }
+        addTeardownBlock { await first.release(); _ = await starting.result }
+        await fulfillment(of: [first.started], timeout: 2)
+        controller.receiveSystemEvent(.sleep)
+        await first.release()
+        try await starting.value
+        let dark = await controller.status()
+        XCTAssertTrue(dark.state.requiresNormalWake)
+        XCTAssertNil(dark.sample.agentObservation)
+        XCTAssertNil(dark.sample.activity)
+        await controller.shutdown()
+        XCTAssertEqual(probes.get(), 0)
+    }
+
+    func testUnpairedNormalWakeDiscardsCachedActivityBeforeEvaluatingConditions() {
+        var settings = Settings()
+        settings.requirement = .count(1)
+        settings.localInference = true
+        var state = ControllerState()
+        state.desiredEnabled = true
+        state.pause = .connectivity
+        let now = Date(timeIntervalSince1970: 100)
+        let model = LocalModelObservation(id: "synthetic", residency: .loaded, activity: .generating,
+                                          inferenceExpiresAt: now.addingTimeInterval(10))
+        let activity = ActivityObservation(gpuPercent: 42, runtimes: [
+            RuntimeObservation(runtime: .mlx, observedAt: now, models: [model])
+        ])
+        let old = MachineSample(batteryPercent: 82, agentActive: true, agentObservation: .active, activity: activity)
+        var engine = MonitorEngine(settings: settings, state: state, sample: old)
+        XCTAssertTrue(activity.hasActiveInference(at: now))
+
+        let effects = engine.handle(.normalWake, now: now)
+        XCTAssertEqual(engine.state.pause, .connectivity)
+        XCTAssertFalse(engine.holding)
+        XCTAssertFalse(effects.contains(.acquireHold(settings)))
+        XCTAssertNotNil(engine.verificationToken)
+        XCTAssertEqual(engine.sample, MachineSample(batteryPercent: 82))
+    }
+
+    func testUnpairedNormalWakeDiscardsSupersededActivityBeforeConnectivityRecovery() async throws {
+        let sampler = WakeActivityFixture()
+        let platform = SamplingFixture(sampler)
+        var settings = Settings()
+        settings.requirement = .count(1)
+        let controller = try samplingController(platform, pause: .connectivity, settings: settings)
+        addTeardownBlock { await sampler.superseded.release(); await sampler.fresh.release() }
+        try await controller.start(afterUpdate: true)
+        await fulfillment(of: [sampler.superseded.started], timeout: 4)
+        let before = await controller.status()
+        XCTAssertEqual(before.state.pause, .connectivity)
+        XCTAssertEqual(before.sample.activity?.gpuPercent, 42)
+        XCTAssertFalse(before.state.lastInternetVerified)
+
+        // No willSleep preceded this notification. Complete the pre-wake
+        // snapshot while the first post-wake snapshot is still gated.
+        await controller.send(.normalWake)
+        let woke = await controller.status()
+        await sampler.superseded.release()
+        await fulfillment(of: [sampler.fresh.started], timeout: 4)
+        let awaitingFresh = await controller.status()
+        XCTAssertEqual(awaitingFresh.state.pause, .connectivity, "a late active agent is not a fresh observation")
+        XCTAssertFalse(awaitingFresh.holding)
+        XCTAssertFalse(awaitingFresh.state.lastInternetVerified)
+        XCTAssertNil(awaitingFresh.sample.agentObservation)
+        XCTAssertNil(awaitingFresh.sample.activity)
+        XCTAssertNil(woke.sample.activity)
+        let earlyAcquisitions = await platform.acquisitions
+        XCTAssertEqual(earlyAcquisitions, 0)
+        await fulfillment(of: [sampler.superseded.cancelled], timeout: 2)
+        let drains = await sampler.drains
+        XCTAssertEqual(drains, 1)
+
+        await sampler.fresh.release()
+        for _ in 0..<150 {
+            if await controller.status().holding { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let recovered = await controller.status()
+        XCTAssertTrue(recovered.holding)
+        XCTAssertNil(recovered.state.pause)
+        XCTAssertFalse(recovered.state.lastInternetVerified)
+        XCTAssertEqual(recovered.sample.agentObservation, .active)
+        XCTAssertEqual(recovered.sample.activity?.gpuPercent, 63)
+    }
+
+    func testUnpairedNormalWakeInvalidatesInferenceLease() async throws {
+        var settings = Settings()
+        settings.agent = false
+        settings.internet = false
+        settings.localInference = true
+        let controller = try samplingController(SamplingFixture(), settings: settings)
+        try await controller.start(afterUpdate: true)
+        let peer = ControllerPeer(uid: getuid(), pid: getpid())
+        let begun = await controller.request(.init(command: .inferenceBegin,
+                                                   inference: .init(runtime: .mlx, model: "synthetic")), peer: peer)
+        let token = try XCTUnwrap(begun.inferenceToken)
+        XCTAssertEqual(begun.status?.sample.activity?.runtimes.first?.models.first?.name, "synthetic")
+
+        await controller.send(.normalWake)
+        let heartbeat = await controller.request(.init(command: .inferenceHeartbeat, inferenceToken: token), peer: peer)
+        XCTAssertNotNil(heartbeat.error)
+        let status = await controller.status()
+        XCTAssertNil(status.sample.activity)
+        XCTAssertFalse(status.holding)
+    }
+
+    private func samplingController(_ platform: SamplingFixture, pause: PauseReason? = nil,
+                                    settings: Settings? = nil) throws -> ControllerService {
+        let directory = URL(fileURLWithPath: "/tmp/na-" + UUID().uuidString.prefix(8))
+        let run = directory.appendingPathComponent("run")
+        try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let store = SettingsStore(url: directory.appendingPathComponent("config.json"))
+        var defaultSettings = Settings()
+        defaultSettings.forever = true
+        try store.save(settings ?? defaultSettings, expected: nil)
+        var state = ControllerState()
+        state.desiredEnabled = true
+        state.pause = pause
+        state.powerRestorationPending = false
+        try StateJournal.saveOwned(state, directory: run, finished: true)
+        let controller = try ControllerService(platform: platform, settingsStore: store, runtimeDirectory: run)
+        addTeardownBlock { await controller.shutdown(); try FileManager.default.removeItem(at: directory) }
+        return controller
+    }
+
+    private func waitForPowerSample(_ count: Int, controller: ControllerService) async throws {
+        for _ in 0..<150 {
+            if (await controller.status().sample.batteryPercent ?? 0) >= count { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw IPCError.invalid("power sampling stalled behind activity gate")
+    }
+
+    func testSleepDrainDiscardsCompletedActivityBeforeTheFirstWakeSample() async throws {
+        let agents = AgentActivityMonitor { _ in AgentProbe(processes: "", assertions: "", network: "") }
+        let observer = LocalRuntimeObserver(fetch: { _ in throw NativeOperationError.unavailable }, lmStudioProcesses: { nil })
+        let telemetry = ActivityTelemetry(runtimeObserver: observer, metrics: { (nil, 42) }, mlxIdentity: { _ in false })
+        let sampler = ActivitySampler(agents: agents, telemetry: telemetry)
+        var cached = await sampler.snapshot(checkAgentActivity: true)
+        for _ in 0..<100 {
+            if cached.0 == .idle && cached.1.gpuPercent == 42 { break }
+            try await Task.sleep(for: .milliseconds(10))
+            cached = await sampler.snapshot(checkAgentActivity: true)
+        }
+        XCTAssertEqual(cached.0, .idle)
+        XCTAssertEqual(cached.1.gpuPercent, 42)
+        await sampler.drain()
+        let resumed = await sampler.snapshot(checkAgentActivity: true)
+        XCTAssertEqual(resumed.0, .checking)
+        XCTAssertEqual(resumed.1, ActivityObservation())
+        await sampler.drain()
+    }
+
+    func testAgentDrainCancelsAndJoinsProbeThenAllowsNewSampling() async {
+        let blocked = BlockedObservation(), calls = Counter()
+        let drained = expectation(description: "Agent drain returned")
+        let restarted = expectation(description: "Replacement agent probe started")
+        let monitor = AgentActivityMonitor(probe: { _ in
+            if calls.increment() == 1 {
+                await blocked.run()
+            } else {
+                restarted.fulfill()
+            }
+            return AgentProbe(processes: "200 1 /bin/zsh", assertions: "", network: "")
+        })
+        let now = Date()
+        let initial = await monitor.snapshot(now: now)
+        XCTAssertEqual(initial, .checking)
+        await fulfillment(of: [blocked.started], timeout: 2)
+
+        Task {
+            await monitor.drain()
+            XCTAssertEqual(blocked.finished.get(), 1, "Drain returned while the probe was blocked")
+            drained.fulfill()
+        }
+        await fulfillment(of: [blocked.cancelled], timeout: 2)
+        let duringDrain = await monitor.snapshot(now: now.addingTimeInterval(5))
+        XCTAssertEqual(duringDrain, .checking)
+        XCTAssertEqual(calls.get(), 1)
+        await blocked.release()
+        await fulfillment(of: [drained], timeout: 2)
+
+        let afterDrain = await monitor.snapshot(now: now)
+        XCTAssertEqual(afterDrain, .checking, "Cancelled observations must not update the cache")
+        await fulfillment(of: [restarted], timeout: 2)
+        XCTAssertEqual(calls.get(), 2)
+        await monitor.drain()
+    }
+
+    func testTelemetryDrainCancelsAndJoinsRuntimeThenAllowsNewSampling() async {
+        let blocked = BlockedObservation(), calls = Counter(), modelRequests = Counter()
+        let drained = expectation(description: "Telemetry drain returned")
+        let restarted = expectation(description: "Replacement runtime probe started")
+        let observer = LocalRuntimeObserver(fetch: { endpoint in
+            switch endpoint {
+            case .ollamaVersion:
+                if calls.increment() == 1 {
+                    await blocked.run()
+                } else {
+                    restarted.fulfill()
+                }
+                return response(#"{"version":"1.2.3"}"#)
+            case .ollamaModels:
+                _ = modelRequests.increment()
+                return response(#"{"models":[{"name":"synthetic"}]}"#)
+            default:
+                throw NativeOperationError.unavailable
+            }
+        })
+        let telemetry = ActivityTelemetry(runtimeObserver: observer, metrics: { (nil, 42) }, mlxIdentity: { _ in false })
+        let now = Date()
+        let initial = await telemetry.snapshot(now: now)
+        XCTAssertEqual(initial, ActivityObservation())
+        await fulfillment(of: [blocked.started], timeout: 2)
+
+        Task {
+            await telemetry.drain()
+            XCTAssertEqual(blocked.finished.get(), 1, "Drain returned while the runtime probe was blocked")
+            drained.fulfill()
+        }
+        await fulfillment(of: [blocked.cancelled], timeout: 2)
+        let duringDrain = await telemetry.snapshot(now: now.addingTimeInterval(5))
+        XCTAssertEqual(duringDrain, ActivityObservation())
+        XCTAssertEqual(calls.get(), 1)
+        await blocked.release()
+        await fulfillment(of: [drained], timeout: 2)
+        XCTAssertEqual(modelRequests.get(), 0, "Cancellation must skip the follow-up model request")
+
+        let afterDrain = await telemetry.snapshot(now: now)
+        XCTAssertEqual(afterDrain, ActivityObservation(), "Cancelled observations must not update the cache")
+        await fulfillment(of: [restarted], timeout: 2)
+        XCTAssertEqual(calls.get(), 2)
+        await telemetry.drain()
     }
 }

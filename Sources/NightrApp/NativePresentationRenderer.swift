@@ -1,5 +1,6 @@
 #if os(macOS) && DEBUG
 import AppKit
+import ServiceManagement
 import SwiftUI
 import Vision
 import NightrCore
@@ -19,12 +20,38 @@ import NightrController
         draft.displayOn = true
         draft.lock = false
         precondition(draft.batteryProtection && draft.batteryBelow == 20)
+        let reopened = try checkSettingsReceipt(in: output)
         for dark in [false, true] {
             let scheme: ColorScheme = dark ? .dark : .light
             let suffix = dark ? "dark" : "light"
-            for section in NightrSettingsSection.allCases {
+            enum Fixture { case standard, rejectedForce, acquireTimeout, loginRemoval }
+            let sections = NightrSettingsSection.allCases.map { ($0, Fixture.standard) }
+                + [(.protection, .rejectedForce), (.protection, .acquireTimeout), (.general, .loginRemoval)]
+            for (section, fixture) in sections {
                 let updateFixture = DesktopUpdatePresentation(version: "0.1.0", build: "8a41c2d", phase: .ready("0.1.1"))
-                let view = SettingsView(section: .constant(section), status: sample("On"), initialDraft: draft, notificationStatus: .authorized,
+                var feedback = GUIControllerFeedback()
+                let name: String
+                switch fixture {
+                case .rejectedForce:
+                    name = "force-recovery"
+                    var stopped = sample("Off")
+                    stopped.state.powerOwnershipResetRequired = true
+                    feedback.complete(.beginForce, .init(status: stopped, error: "Choose Start to restore protection before using Force mode."))
+                case .acquireTimeout:
+                    name = "acquire-timeout"
+                    feedback.observe(.init(status: sample("Acquire-Timeout")))
+                    precondition(!feedback.canToggleForce)
+                case .loginRemoval:
+                    name = "login-removal"
+                    feedback.observe(.init(status: sample("Off")))
+                case .standard:
+                    name = section.rawValue.lowercased()
+                    feedback.observe(.init(status: sample("On")))
+                }
+                let view = SettingsView(section: .constant(section), feedback: feedback,
+                                        initialDraft: fixture == .loginRemoval ? reopened.settings : draft,
+                                        initialLoginRemovalPending: fixture == .loginRemoval && reopened.pending,
+                                        notificationStatus: .authorized,
                                         updates: updateFixture, readHotspotMode: { .unknown })
                     .environment(\.colorScheme, scheme)
                 let window = makeSettingsWindow(hosting: view)
@@ -33,9 +60,19 @@ import NightrController
                 window.displayIfNeeded()
                 guard let frameView = window.contentView?.superview else { throw RenderError.bitmap }
                 precondition(frameView.bounds.size == window.frame.size)
-                let file = output.appendingPathComponent("settings-\(section.rawValue.lowercased())-\(suffix).png")
+                let file = output.appendingPathComponent("settings-\(name)-\(suffix).png")
                 try capture(frameView, to: file)
-                try checkSettingsWindow(window, frameView: frameView, section: section, capture: file)
+                if fixture == .loginRemoval {
+                    // The opt-out deliberately differs from the enabled alerts
+                    // checkbox in the ordinary General alignment check.
+                    try checkHelperCapture(file, needs: ["launch at login", "login removal incomplete", "reset", "cancel", "retry save"])
+                    continue
+                }
+                try checkSettingsWindow(window, frameView: frameView, section: section, capture: file, rejectedForce: fixture == .rejectedForce)
+                if fixture == .acquireTimeout {
+                    try checkHelperCapture(file, needs: ["stop and quit", "reopen", "start protection"], omits: ["retry save"])
+                }
+                if fixture != .standard { continue }
                 try checkToolbarIconInsets(frameView, capture: file)
                 if section != .general, let scroll = descendants(frameView).compactMap({ $0 as? NSScrollView }).first,
                    let document = scroll.documentView {
@@ -52,16 +89,61 @@ import NightrController
                 let view = LocalModelDetails(row: row).environment(\.colorScheme, scheme)
                 try render(view, size: nil, dark: dark, to: output.appendingPathComponent("model-\(state)-\(suffix).png"))
             }
-            let fixtures: [(String, ControllerStatus?, DesktopServiceStatus?)] = [
+            let fixtures: [(String, ControllerStatus?, GUIHelperSetupState)] = [
                 ("Off", sample("Off"), .enabled), ("On", sample("On"), .enabled),
                 ("Paused", sample("Paused"), .enabled), ("Recovering", sample("Recovering"), .enabled),
-                ("Error", sample("Error"), .notRegistered), ("Checking", nil, nil),
-                ("Approval", sample("Error"), .requiresApproval)
+                ("Ownership", sample("Ownership"), .enabled), ("Crash-Limit", sample("Crash-Limit"), .enabled),
+                ("Login-Opt-Out", sample("Login-Opt-Out"), .enabled),
+                ("Acquire-Timeout", sample("Acquire-Timeout"), .enabled),
+                ("Error", sample("Error"), .needsRegistration), ("Checking", nil, .checking),
+                ("Approval", sample("Off"), .requiresApproval),
+                ("Helper-Failed", sample("Error"), .registrationFailed("Could not register the power helper.")),
+                ("Helper-Missing", sample("Off"), .missingFiles),
+                ("Helper-Outdated", sample("Off"), .outdated),
+                ("Helper-Blocked", sample("Error"), .restorationBlocked),
+                ("Helper-Unreachable", sample("Off"), .verificationFailed)
             ]
             for (label, status, helper) in fixtures {
                 let view = NightrPopover(status: status, error: nil, helperStatus: helper)
                     .environment(\.colorScheme, scheme)
-                try render(view, size: nil, dark: dark, to: output.appendingPathComponent("popover-\(label.lowercased())-\(suffix).png"))
+                let file = output.appendingPathComponent("popover-\(label.lowercased())-\(suffix).png")
+                try render(view, size: nil, dark: dark, to: file)
+                switch label {
+                case "Paused":
+                    try checkHelperCapture(file, needs: ["closed", "open the lid", "brightness", "stop protection"],
+                                           omits: ["start protection", "retry setup"])
+                case "Ownership", "Crash-Limit":
+                    try checkHelperCapture(file, needs: ["restore protection", "stop protection", "start protection"])
+                case "Login-Opt-Out":
+                    try checkHelperCapture(file, needs: ["login resume", "stop protection", "start protection"])
+                case "Acquire-Timeout":
+                    try checkHelperCapture(file, needs: ["restart", "stop protection", "stop and quit", "reopen"],
+                                           omits: ["force mode", "retry setup"])
+                case "Approval": try checkHelperCapture(file, needs: ["login items", "finish setup"])
+                case "Helper-Failed": try checkHelperCapture(file, needs: ["retry setup", "stop protection"])
+                case "Helper-Missing": try checkHelperCapture(file, needs: ["files are missing", "reinstall nightr"],
+                                                             omits: ["retry setup", "finish setup"])
+                case "Helper-Blocked": try checkHelperCapture(file, needs: ["restore power settings", "retry setup", "stop protection"])
+                case "Helper-Unreachable": try checkHelperCapture(file, needs: ["respond", "retry setup", "terminal"])
+                case "Helper-Outdated": try checkHelperCapture(file, needs: ["needs an update", "stop and quit", "terminal"],
+                                                              omits: ["retry setup", "finish setup"])
+                default: break
+                }
+            }
+            let helperSize = NSSize(width: GuidedPowerHelperStep.width, height: GuidedPowerHelperStep.height)
+            for (label, state) in [("approval", GUIHelperSetupState.requiresApproval), ("ready", .enabled),
+                                   ("outdated", .outdated), ("unreachable", .verificationFailed)] {
+                let file = output.appendingPathComponent("guided-helper-\(label)-\(suffix).png")
+                let view = GuidedPowerHelperStep(state: state, advance: {}).environment(\.colorScheme, scheme)
+                try render(view, size: helperSize, dark: dark, to: file)
+                if state == .requiresApproval {
+                    try checkHelperCapture(file, needs: ["mac awake", "login items", "later", "open system settings"], omits: ["ready", "done"])
+                } else if state == .outdated || state == .verificationFailed {
+                    let expected = state == .outdated ? "needs an update" : "check again"
+                    try checkHelperCapture(file, needs: [expected, "terminal", "later"], omits: ["ready", "done"])
+                } else {
+                    try checkHelperCapture(file, needs: ["ready", "done"], omits: ["open system settings"])
+                }
             }
         }
         // Run the deterministic routing/state contracts even on Command Line
@@ -80,9 +162,15 @@ import NightrController
         }
         precondition(labels.count == 5 && symbols.count == 5)
         try checkRegistration()
-        try checkSettingsReceipt(in: output)
         print("Rendered full Settings windows and synthetic popover states; artwork, popover sizing, launch/state and synthetic-registration contracts passed.")
     }
+    private static func checkHelperCapture(_ file: URL, needs required: [String], omits forbidden: [String] = []) throws {
+        let labels = try recognizedLabels(in: file)
+        guard required.allSatisfy({ labels.contains($0) }), !forbidden.contains(where: { labels.contains($0) }) else {
+            throw RenderError.helperControls(file.lastPathComponent)
+        }
+    }
+
     private static func checkMenuSizing() {
         let fixture = MenuFixture(status: sample("On"))
         let popover = makeMenuPopover(hosting: MenuFixtureHost(fixture: fixture))
@@ -106,7 +194,7 @@ import NightrController
         @ObservedObject var fixture: MenuFixture
         var body: some View { NightrPopover(status: fixture.status, error: nil, helperStatus: .enabled) }
     }
-    private static func checkSettingsReceipt(in output: URL) throws {
+    private static func checkSettingsReceipt(in output: URL) throws -> (settings: NightrCore.Settings, pending: Bool) {
         let directory = output.appendingPathComponent("save-contract")
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = SettingsStore(url: directory.appendingPathComponent("config.json"))
@@ -117,8 +205,20 @@ import NightrController
         try store.save(external, expected: committed)
         do { try store.save(draft, expected: committed); preconditionFailure("Concurrent settings overwrite accepted") }
         catch { let retained = try store.load(); precondition(retained == external) }
+        let reopened = try SettingsStore(url: store.url).loadForEditing()
+        precondition(!reopened.settings.launchAtLogin && reopened.pendingLoginRemoval != nil)
+        return (reopened.settings, reopened.pendingLoginRemoval != nil)
     }
     private static func checkRegistration() throws {
+        // Use the SDK's actual error constants with synthetic replies. No
+        // live service is constructed, queried or unregistered here.
+        let domain: String
+        if #available(macOS 15, *) { domain = SMAppServiceErrorDomain }
+        else { domain = "SMAppServiceErrorDomain" }
+        let missingJob = Int(kSMErrorJobNotFound)
+        precondition(ServiceRemoval.isJobNotFound(NSError(domain: domain, code: missingJob)))
+        precondition(!ServiceRemoval.isJobNotFound(NSError(domain: domain, code: Int(kSMErrorAuthorizationFailure))))
+        precondition(!ServiceRemoval.isJobNotFound(NSError(domain: "Synthetic.Other", code: missingJob)))
         let existing = SyntheticService("existing", .enabled), pending = SyntheticService("pending", .requiresApproval)
         let retained = try DesktopRegistrationReceipt.enable([existing, pending])
         precondition(retained.pending == ["pending"] && existing.actions.isEmpty && pending.actions.isEmpty)
@@ -168,7 +268,8 @@ import NightrController
         view.subviews.flatMap { [$0] + descendants($0) }
     }
 
-    private static func checkSettingsWindow(_ window: NSWindow, frameView: NSView, section: NightrSettingsSection, capture: URL) throws {
+    private static func checkSettingsWindow(_ window: NSWindow, frameView: NSView, section: NightrSettingsSection, capture: URL,
+                                            rejectedForce: Bool) throws {
         let fields = descendants(frameView).compactMap { $0 as? NSTextField }
         guard let title = fields.first(where: { $0.accessibilityIdentifier() == "settings-window-title" }) else { throw RenderError.missingTitle }
         let titleFrame = frameView.convert(title.bounds, from: title)
@@ -176,10 +277,7 @@ import NightrController
         precondition(window.title == title.stringValue && window.titleVisibility == .hidden)
         precondition(window.frame.size == NSSize(width: 470, height: SettingsLayout.bodyHeight), "Settings window size drifted from the approved preview")
         // Read the rendered pane so unexpected SwiftUI-only rows are covered as well.
-        let request = VNRecognizeTextRequest()
-        request.recognitionLanguages = ["en-US"]
-        try VNImageRequestHandler(url: capture).perform([request])
-        let labels = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
+        let labels = try recognizedLabels(in: capture)
         let required: [String]
         switch section {
         case .advanced: required = ["check interval", "first retry delay", "scheduled wait"]
@@ -194,6 +292,9 @@ import NightrController
         if section == .protection {
             guard labels.contains("allow sleep below"), labels.contains("internet is available"),
                   !labels.contains("connectivity settings") else { throw RenderError.generalControl("Protection rows") }
+            if rejectedForce && (!labels.contains("choose start") || !labels.contains("restore protection") || labels.contains("retry save")) {
+                throw RenderError.generalControl("Force recovery hint or Save action")
+            }
             return
         }
         try checkGeneralCheckboxes(capture, width: frameView.bounds.width)
@@ -203,6 +304,13 @@ import NightrController
         for extra in ["power helper", "set up nightr", "force mode"] where labels.contains(extra) {
             throw RenderError.generalControl(extra)
         }
+    }
+
+    private static func recognizedLabels(in capture: URL) throws -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["en-US"]
+        try VNImageRequestHandler(url: capture).perform([request])
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
     }
 
     /// Compare the trailing 32 × 24 pt of both General rows in the full-window
@@ -318,6 +426,16 @@ import NightrController
         var state = ControllerState(); state.desiredEnabled = label != "Off"
         state.internet = label == "Recovering" ? .checking : label == "On" ? .verified : .unavailable
         state.pause = label == "Error" ? .setup : label == "Off" ? .stopped : .connectivity
+        if label == "Ownership" { state.pause = .ownership; state.powerOwnershipResetRequired = true }
+        if label == "Crash-Limit" { state.pause = .crashLimit; state.crashRestarts = 4 }
+        if label == "Login-Opt-Out" { state.pause = .loginOptOut }
+        if label == "Acquire-Timeout" {
+            state.pause = .ownership
+            state.powerRestorationPending = true
+            return ControllerStatus(engine: MonitorEngine(state: state, sample: MachineSample(setupReady: true)),
+                                    message: UnacknowledgedPowerAcquire().localizedDescription,
+                                    holding: false, controllerRestartRequired: true)
+        }
         if label == "Recovering" {
             var outage = OutageLedger(now: Date(timeIntervalSince1970: 0), settings: NightrCore.Settings()); outage.consumed = 2; state.outage = outage
         }
@@ -328,8 +446,13 @@ import NightrController
             .init(runtime: .llamaCPP, observedAt: now, models: [.init(id: "sample-server", residency: .loaded)]),
             .init(runtime: .mlx, observedAt: now, models: [.init(id: "sample-inventory", residency: .available)])
         ])
-        return ControllerStatus(engine: MonitorEngine(state: state, sample: MachineSample(batteryPercent: 100, agentActive: true, setupReady: label != "Error", agentObservation: .active, activity: activity)), holding: label == "On")
+        if label == "Paused" { state.powerRestorationPending = true }
+        let sample = MachineSample(batteryPercent: 100, agentActive: true, lidClosed: label == "Paused", setupReady: label != "Error",
+                                   agentObservation: .active, activity: activity)
+        return ControllerStatus(engine: MonitorEngine(state: state, sample: sample),
+                                message: label == "Paused" ? DisplayRestorationDeferred().localizedDescription : nil,
+                                holding: label == "On")
     }
-    private enum RenderError: Error { case bitmap, missingTitle, generalControl(String) }
+    private enum RenderError: Error { case bitmap, missingTitle, generalControl(String), helperControls(String) }
 }
 #endif

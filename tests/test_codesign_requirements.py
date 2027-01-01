@@ -113,10 +113,13 @@ def test_release_verifies_dmg_and_both_package_guards_with_inline_requirements(t
     monkeypatch.setattr(installer, 'run', run)
     location_checked = []
     monkeypatch.setattr(release, 'verify_location_access', location_checked.append)
+    service_checked = []
+    monkeypatch.setattr(release, 'verify_service_build', service_checked.append)
     monkeypatch.setattr(sys, 'argv', ['verify_release', '--dmg', str(tmp_path / 'signed.dmg'),
                                     '--team-id', 'ABCDE12345', '--version', '0.1.0'] +
                         (['--current-candidate'] if current_candidate else []))
     assert release.main() == 0
+    assert service_checked == location_checked
     if current_candidate:
         assert len(location_checked) == 2 and location_checked[0] == app
         assert location_checked[1].parts[-3:] == ('Payload', 'Applications', 'Nightr.app')

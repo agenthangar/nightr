@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import uuid
 import notary_checkpoint
 import verify_release
 
@@ -56,10 +57,26 @@ def runtime(lock, destination):
     shutil.copy2(ROOT / "packaging/python3", destination / "bin/python3")
     (destination / "bin/python3").chmod(0o755)
 
-def write_app_info(app, version, team, revision):
+def stamp_service_build(source_root):
+    # Distinguish independent builds of the same revision, including a
+    # re-signed repair. Resumed notary checkpoints keep the original stamp.
+    generation = "nightr-v2-" + uuid.uuid4().hex
+    policy = source_root / "Sources/NightrPowerProtocol/PowerServiceBuild.swift"
+    template = policy.read_text()
+    if template.count('"nightr-v2-development"') != 1:
+        raise ValueError("Missing service build placeholder")
+    policy.write_text(template.replace('"nightr-v2-development"', json.dumps(generation)))
+    for label in ("ai.nightr.agent", "ai.nightr.powerhelper"):
+        path = source_root / "packaging" / (label + ".plist")
+        job = plistlib.loads(path.read_bytes())
+        job.setdefault("EnvironmentVariables", {})["NIGHTR_SERVICE_BUILD"] = generation
+        path.write_bytes(plistlib.dumps(job))
+    return generation
+
+def write_app_info(app, version, team, revision, service_build):
     info = {"CFBundleIdentifier": "ai.nightr.app", "CFBundleName": "Nightr", "CFBundleDisplayName": "Nightr",
             "CFBundleExecutable": "NightrApp", "CFBundleIconFile": "Nightr", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
-            "CFBundleVersion": version, "NightrSourceRevision": revision,
+            "CFBundleVersion": version, "NightrSourceRevision": revision, "NightrServiceBuild": service_build,
             "LSMinimumSystemVersion": "13.0", "LSUIElement": True,
             "NSHighResolutionCapable": True, "NightrTeamID": team, "NightrProtocolVersion": 1,
             "NSLocationUsageDescription": "Nightr uses Location Services to find nearby Wi-Fi networks when you choose a backup hotspot.",
@@ -115,6 +132,7 @@ def main():
             shutil.copy2(ROOT / "Package.swift", source_root / "Package.swift")
             for directory in ["Sources", "native-tests", "packaging"]:
                 shutil.copytree(ROOT / directory, source_root / directory, symlinks=True)
+            service_build = stamp_service_build(source_root)
             policy = source_root / "Sources/NightrInstallerGuard/BuildPolicy.swift"
             policy.write_text("enum BuildPolicy { static let teamID = " + json.dumps(team) + "; static let version = " + json.dumps(args.version) + " }\n")
             scratch = stage / "build"
@@ -130,9 +148,9 @@ def main():
                 if sorted(architectures) != ["arm64", "x86_64"]: raise RuntimeError(f"Non-universal binary: {target}")
             create_cli_alias(macos)
             daemon = app / "Contents/Library/LaunchDaemons"; daemon.mkdir(parents=True)
-            shutil.copy2(ROOT / "packaging/ai.nightr.powerhelper.plist", daemon)
+            shutil.copy2(source_root / "packaging/ai.nightr.powerhelper.plist", daemon)
             agents = app / "Contents/Library/LaunchAgents"; agents.mkdir(parents=True)
-            shutil.copy2(ROOT / "packaging/ai.nightr.agent.plist", agents)
+            shutil.copy2(source_root / "packaging/ai.nightr.agent.plist", agents)
             shutil.copytree(ROOT / "libexec", resources / "libexec")
             shutil.copy2(ROOT / "scripts/nightr_install.py", resources / "libexec/nightr_install.py")
             shutil.copytree(ROOT / "zsh", resources / "zsh")
@@ -141,7 +159,7 @@ def main():
             render_app_icon(resources)
             phase("Downloading checksum-pinned standalone Python runtimes")
             runtime(json.loads((ROOT / "packaging/runtime-lock.json").read_text()), resources / "runtime")
-            write_app_info(app, args.version, team, run("git", "-C", ROOT, "rev-parse", "HEAD"))
+            write_app_info(app, args.version, team, run("git", "-C", ROOT, "rev-parse", "HEAD"), service_build)
             phase("Signing app and bundled executables")
             # Sign every standalone Python Mach-O before signing its enclosing app.
             magic = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
@@ -178,6 +196,7 @@ def main():
                 requirement = f'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
                 run("/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, checkpoint.path("dmg"))
         verify_release.verify_location_access(app)
+        verify_release.verify_service_build(app)
         checkpoint.notarize("app", settings["NIGHTR_NOTARY_PROFILE"], run)
         run("/usr/bin/xcrun", "stapler", "staple", app)
         run("/usr/bin/xcrun", "stapler", "validate", app)
@@ -218,7 +237,9 @@ def main():
             shutil.copytree(app, image / "Nightr.app", symlinks=True); shutil.copy2(package, image / "Nightr.pkg")
             (image / "Install Nightr.txt").write_text(
                 "Open Nightr.pkg to install the signed app and command. macOS Installer opens Nightr in your menu bar. "
-                "If it does not appear, open Nightr from Applications. Choose Set up to authorize the power helper. "
+                "Nightr starts power-helper setup after this launch. If macOS requires approval, follow the prompt "
+                "or choose Finish setup from the menu bar when you are ready. "
+                "If Nightr does not open, open it from Applications and click its menu bar icon to find setup. "
                 "On a first install, protection starts only when you enable it.\n"
             )
             run("/usr/bin/hdiutil", "create", "-volname", "Nightr", "-srcfolder", image, "-format", "UDZO", "-ov", dmg)

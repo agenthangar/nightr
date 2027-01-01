@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nightr · Package commands preview</title>
+<style>
+:root{color-scheme:dark;font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#eeeef2;background:#15161a;--line:#3b3d45;--muted:#b4b7c3;--cyan:#91ddec}
+*{box-sizing:border-box}
+body{margin:0}
+main{width:min(100%,55rem);margin:auto;padding:clamp(1rem,5vw,3rem)}
+header,footer,.brand{display:flex;align-items:center;gap:.7rem}
+header{justify-content:space-between;margin-bottom:2rem}
+.brand{font-size:1.2rem;font-weight:650;letter-spacing:-.02em}
+header small{color:var(--cyan);font-weight:550}
+h1{font-size:clamp(1.8rem,5vw,2.55rem);line-height:1.15;letter-spacing:-.035em;margin:0 0 .65rem}
+p{margin:0;color:var(--muted)}
+form{display:grid;grid-template-columns:1fr 1fr 1.4fr;gap:1rem;margin:1.6rem 0 1.25rem}
+label{display:grid;gap:.4rem;min-width:0;font-size:.9rem;color:#c6c9d2}
+select,button{font:inherit;font-size:.95rem;min-width:0;padding:.55rem .75rem;border:1px solid #52545e;border-radius:.55rem;background:#26282f;color:#f1f1f6;cursor:pointer}
+select{width:100%}
+button:hover{background:#34363f}
+:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}
+section{background:#0c0e12;border:1px solid var(--line);border-radius:.85rem;box-shadow:0 8px 24px #0002}
+section h2{position:relative;font-size:.85rem;font-weight:550;color:#cad0db;text-align:center;margin:0;padding:.6rem;border-bottom:1px solid #303139}
+section h2:before{content:'';position:absolute;top:calc(50% - 5px);left:15px;width:10px;height:10px;border-radius:50%;background:#ff6058;box-shadow:17px 0 #ffbd2e,34px 0 #28c840}
+article{padding:clamp(1rem,3vw,1.5rem);min-height:15rem}
+pre{font: .925rem/1.65 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+#command{color:var(--cyan);margin-bottom:1rem}
+#result{margin-top:1rem}
+.waiting{color:#f1c57a}.ok{color:#95d9a4}.error{color:#ffaba2}
+footer{flex-wrap:wrap;margin-top:1.15rem}
+#next{background:#b4edf6;border-color:#b4edf6;color:#11242d;font-weight:600}
+#next:hover{background:#d9f7fc}
+#reset{margin-left:auto;background:transparent;border-color:transparent;color:var(--muted)}
+aside{margin-top:1.25rem;color:var(--muted);font-size:.88rem}
+@media(max-width:650px){form{grid-template-columns:1fr 1fr;gap:.8rem}label:last-child{grid-column:1/-1}header{margin-bottom:1.3rem}footer{gap:.3rem}button{padding:.5rem .6rem}}
+@media(max-width:400px){form{grid-template-columns:1fr}header small{font-size:.75rem}article{min-height:12rem}}
+</style>
+<main>
+  <header><div class="brand"><img width="38" height="38" src="nightr-app-icon.png" alt="">Nightr</div><small>Interactive proposal</small></header>
+  <h1>Package commands</h1>
+  <p>Try a sample update, repair or removal. This preview runs no commands and never asks for your password.</p>
+  <form onsubmit="return false">
+    <label>Installed with<select id="owner">
+      <option value="direct">Signed package</option><option value="brew">Homebrew</option>
+    </select></label>
+    <label>Command<select id="action">
+      <option value="update">Update</option><option value="reinstall">Reinstall</option><option value="uninstall">Uninstall</option>
+    </select></label>
+    <label>Sample scenario<select id="scenario">
+      <option value="ready">Ready</option><option value="absent">Not installed</option>
+      <option value="conflict">Conflicting receipts</option><option value="denied">Approval denied</option>
+      <option value="power">Power restoration pending</option>
+    </select></label>
+  </form>
+  <section aria-label="Simulated Terminal">
+    <h2>Terminal · Sample</h2>
+    <article>
+      <pre id="command"></pre>
+      <pre id="transcript"></pre>
+      <pre id="result" role="status"></pre>
+    </article>
+  </section>
+  <footer>
+    <button id="next">Continue</button><button id="cancel">Cancel</button>
+    <button id="stop" hidden>Simulate Stop</button><button id="reset">Reset</button>
+  </footer>
+  <aside>Reinstall repairs the current version. Uninstall removes Nightr and its services, keeping preferences and saved hotspot credentials.</aside>
+</main>
+<script>
+const element = id => document.getElementById(id);
+let step, cancelled, stopped;
+function render() {
+  const action = element('action').value;
+  const scenario = element('scenario').value;
+  const brew = element('owner').value === 'brew';
+  const owner = brew ? 'Homebrew' : 'signed package';
+  const removal = action === 'uninstall';
+  const version = action === 'update' ? '0.1.6' : '0.1.5';
+  const approvalStep = removal ? 2 : 1;
+  const fresh = brew ? 'Install with brew install --cask agenthangar/tap/nightr.' : 'Open Nightr.pkg from the signed DMG to install.';
+  const lines = [`Nightr 0.1.5 · ${owner} · Protection on`];
+  const next = element('next');
+  const result = element('result');
+  element('command').textContent = `$ nightr ${action}`;
+  next.textContent = removal ? 'Review removal' : 'Continue';
+  let done = false;
+  function show(text, tone = '', finished = false) {
+    result.textContent = text;
+    result.className = tone;
+    done = finished;
+  }
+  if (scenario === 'absent') {
+    lines[0] = 'Nightr is not installed.';
+    show(fresh, '', true);
+  } else if (scenario === 'conflict') {
+    lines[0] = 'The Homebrew and signed package records disagree.';
+    show('Nothing changed. Check the installation receipts before retrying.', 'error', true);
+  } else if (cancelled) {
+    show('Cancelled. Protection is still on. Nothing changed.', '', true);
+  } else if (step === 0) {
+    show({
+      update: 'Verified the signed update to 0.1.6.',
+      reinstall: 'Verified the signed 0.1.5 package for repair.',
+      uninstall: 'Verified the installation and its owner.'
+    }[action], 'ok');
+  } else if (step < approvalStep) {
+    next.textContent = 'Confirm removal';
+    show('Remove Nightr and its background services?\nYour settings and saved hotspot credentials will be kept. [y/N]', 'waiting');
+  } else if (step === approvalStep) {
+    next.textContent = scenario === 'denied' ? 'Simulate denial' : 'Simulate approval';
+    show('Administrator approval required. Terminal hides what you type.\nPassword:', 'waiting');
+  } else if (scenario === 'denied') {
+    show('Approval denied. Protection is still on. Nothing changed.', 'error', true);
+  } else if (scenario === 'power') {
+    show('Power restoration is pending. The app and helper are still installed.\nResolve the power warning in Nightr, then retry.', 'error', true);
+  } else {
+    lines.push('Approved. Released protection and restored power settings.');
+    if (stopped) lines.push('Stop received. Protection will stay off.');
+    if (step === approvalStep + 1) {
+      next.textContent = 'Show result';
+      show(removal ? 'Unregistering services and removing owned files…' :
+        `Installing Nightr ${version} via ${owner}…`, 'waiting');
+    } else if (removal) {
+      show('Nightr removed. Preferences and saved hotspot credentials kept.\n' + fresh, 'ok', true);
+    } else {
+      show(`Verified Nightr ${version} · ${owner}\n` +
+        (stopped ? 'Protection is off. Your Stop was saved.' : 'Protection resumed.'), 'ok', true);
+    }
+  }
+  element('transcript').textContent = lines.join('\n');
+  next.hidden = done;
+  element('cancel').hidden = done || step > approvalStep;
+  element('stop').hidden = done || removal || stopped || step !== approvalStep + 1;
+}
+function reset() { step = 0; cancelled = stopped = false; render(); }
+for (const input of document.querySelectorAll('select')) input.addEventListener('change', reset);
+element('next').onclick = () => { step++; render(); };
+element('cancel').onclick = () => { cancelled = true; render(); };
+element('stop').onclick = () => { stopped = true; render(); };
+element('reset').onclick = reset;
+reset();
+</script>
+</html>

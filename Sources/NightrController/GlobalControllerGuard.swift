@@ -11,21 +11,20 @@ import Glibc
 /// The privileged package creates these fixed, content-free lock files.
 /// Controllers never create, repair or chmod system-owned installation files.
 final class GlobalControllerGuard {
-    // POSIX record locks are process-owned. Serializing startup also prevents a
-    // second startup from opening/closing update.lock while our record is held.
-    private static let startupGate = NSLock()
     private var controllerFD: Int32 = -1
     init(directory: URL, expectedUID: uid_t = 0,
          markerCheck: (URL) throws -> Void = GlobalControllerGuard.requireNoTransaction) throws {
-        Self.startupGate.lock()
-        defer { Self.startupGate.unlock() }
+        guard DesktopRegistrationGate.processLock.try() else {
+            throw IPCError.invalid("Nightr is starting or changing setup. Retry when it finishes.")
+        }
+        defer { DesktopRegistrationGate.processLock.unlock() }
         var info = stat()
         guard lstat(directory.path, &info) == 0, info.st_uid == expectedUID,
               (info.st_mode & S_IFMT) == S_IFDIR, (info.st_mode & 0o777) == 0o755 else {
             throw IPCError.invalid("Nightr installation update guards need repair; run setup")
         }
-        let marker = directory.appendingPathComponent("install-transaction.json")
-        try markerCheck(marker)
+        let markers = ["install-transaction.json", "uninstall-transaction.json", "uninstall-completed.json"]
+        for marker in markers { try markerCheck(directory.appendingPathComponent(marker)) }
         func openLock(_ name: String) throws -> Int32 {
             let fd = open(directory.appendingPathComponent(name).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw IPCError.invalid("Nightr installation update guards are missing; repair the package") }
@@ -53,9 +52,9 @@ final class GlobalControllerGuard {
         guard globalFlock(controller, LOCK_SH | LOCK_NB) == 0 else {
             throw IPCError.invalid("Nightr is being updated; retry after the update finishes")
         }
-        // A late preinstall marker must also block startup. Existence, malformed
-        // content and lookup failures all require explicit trusted repair.
-        try markerCheck(marker)
+        // A marker published during startup still blocks access to the payload.
+        for marker in markers { try markerCheck(directory.appendingPathComponent(marker)) }
+        try Self.requireIdleServiceRemoval(directory: directory, expectedUID: expectedUID)
         controllerFD = controller
         retained = true
     }
@@ -63,6 +62,23 @@ final class GlobalControllerGuard {
         var info = stat()
         if lstat(marker.path, &info) == -1 && errno == ENOENT { return }
         throw IPCError.invalid("Nightr installation is incomplete or being updated; finish or repair the installation")
+    }
+    private static func requireIdleServiceRemoval(directory: URL, expectedUID: uid_t) throws {
+        let path = directory.appendingPathComponent("uninstall-services.json").path
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 && errno == ENOENT { return }
+        guard fd >= 0 else { throw IPCError.invalid("Cannot verify Nightr service removal state") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == expectedUID, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1, (info.st_mode & 0o7777) == 0o644 else {
+            throw IPCError.invalid("Unsafe Nightr service removal state")
+        }
+        // The app keeps this lock across ServiceManagement operations, even
+        // if the coordinating process drops the installation locks on exit.
+        guard globalFlock(fd, LOCK_SH | LOCK_NB) == 0 else {
+            throw IPCError.invalid("Nightr services are being removed")
+        }
     }
     private static func record(type: Int16) -> flock {
         var lock = flock()

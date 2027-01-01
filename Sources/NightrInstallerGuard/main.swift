@@ -45,24 +45,29 @@ func readBounded(_ fd: Int32) throws -> Data {
 final class RootStore {
     let directory: Int32
     let serial: Int32
-    init() throws {
+    init(createIfMissing: Bool = true) throws {
         try protectedPath("/Library/Application Support")
-        if mkdir(statePath, 0o755) != 0 && errno != EEXIST { throw InstallGuardError.systemFailure }
+        if createIfMissing && mkdir(statePath, 0o755) != 0 && errno != EEXIST { throw InstallGuardError.systemFailure }
         directory = open(statePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         try require(directory >= 0); try metadata(directory, uid: 0, mode: 0o755, directory: true)
-        serial = openat(directory, "installer-guard.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let flags = O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | (createIfMissing ? O_CREAT : 0)
+        serial = openat(directory, "installer-guard.lock", flags, 0o600)
         try require(serial >= 0); try metadata(serial, uid: 0, mode: 0o600)
         try require(flock(serial, LOCK_EX | LOCK_NB) == 0)
     }
     deinit { close(serial); close(directory) }
-    func lockFile(_ name: String) throws -> Int32 {
-        var fd = openat(directory, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
-        if fd >= 0 { try require(fchmod(fd, 0o666) == 0 && fsync(fd) == 0 && fsync(directory) == 0) }
-        else { try require(errno == EEXIST); fd = openat(directory, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC) }
+    func lockFile(_ name: String, createIfMissing: Bool = true) throws -> Int32 {
+        let flags = O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
+        var fd: Int32
+        if createIfMissing {
+            fd = openat(directory, name, flags | O_CREAT | O_EXCL, 0o666)
+            if fd >= 0 { try require(fchmod(fd, 0o666) == 0 && fsync(fd) == 0 && fsync(directory) == 0) }
+            else { try require(errno == EEXIST); fd = openat(directory, name, flags) }
+        } else { fd = openat(directory, name, flags) }
         try require(fd >= 0); try metadata(fd, uid: 0, mode: 0o666); return fd
     }
     func load() throws -> InstallMarker? {
-        let fd = openat(directory, markerName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = openat(directory, markerName, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 && errno == ENOENT { return nil }
         try require(fd >= 0); defer { close(fd) }
         try metadata(fd, uid: 0, mode: 0o600)
@@ -137,11 +142,12 @@ func requirement(_ identifier: String) -> SecRequirement? {
     guard SecRequirementCreateWithString(expression as CFString, [], &result) == errSecSuccess else { return nil }
     return result
 }
-func verifyStatic(_ path: String, identifier: String) throws {
+func verifyStatic(_ path: String, identifier: String, verifyNestedCode: Bool = false) throws {
     var code: SecStaticCode?
     try require(SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess)
     guard let code, let req = requirement(identifier) else { throw InstallGuardError.invalidSignature }
-    try require(SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate), req) == errSecSuccess)
+    let flags = kSecCSCheckAllArchitectures | kSecCSStrictValidate | (verifyNestedCode ? kSecCSCheckNestedCode : 0)
+    try require(SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: flags), req) == errSecSuccess)
 }
 func verifySelf() throws {
     try require(InstallPolicy.validTeam(BuildPolicy.teamID) && InstallPolicy.validVersion(BuildPolicy.version))
@@ -221,20 +227,30 @@ func run(_ executable: String, _ arguments: [String], captureOutput: Bool = true
     else if process.terminationStatus != 0 { throw InstallGuardError.systemFailure }
     return data
 }
-func installedVersion(receipt: Bool) throws -> String {
-    try protectedPath(appPath, stop: "/Applications")
-    let data = try Data(contentsOf: URL(fileURLWithPath: appPath + "/Contents/Info.plist"))
+func installedVersion(receipt: Bool, at path: String = appPath, verifyNestedCode: Bool = false) throws -> String {
+    let boundary = path == appPath ? "/Applications" : statePath
+    let infoPath = path + "/Contents/Info.plist"
+    try protectedPath(infoPath, stop: boundary)
+    let data: Data
+    if verifyNestedCode {
+        let fd = open(infoPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        try require(fd >= 0)
+        defer { close(fd) }
+        var file = stat()
+        try require(fstat(fd, &file) == 0 && file.st_uid == 0 && file.st_mode & S_IFMT == S_IFREG && file.st_mode & 0o022 == 0)
+        data = try readBounded(fd)
+    } else { data = try Data(contentsOf: URL(fileURLWithPath: infoPath)) }
     guard let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
           let version = info["CFBundleShortVersionString"] as? String else { throw InstallGuardError.incompleteInstallation }
     try require(InstallPolicy.validVersion(version) && info["NightrTeamID"] as? String == BuildPolicy.teamID)
-    try verifyStatic(appPath, identifier: "ai.nightr.app")
+    try verifyStatic(path, identifier: "ai.nightr.app", verifyNestedCode: verifyNestedCode)
     for (name, identifier) in [("nightr-native", "ai.nightr.controller"), ("nightr-powerhelper", "ai.nightr.powerhelper"), ("NightrNetworkWorker", "ai.nightr.networkworker")] {
-        let path = appPath + "/Contents/MacOS/" + name; try protectedPath(path, stop: "/Applications")
-        try verifyStatic(path, identifier: identifier)
+        let binary = path + "/Contents/MacOS/" + name; try protectedPath(binary, stop: boundary)
+        try verifyStatic(binary, identifier: identifier)
     }
     try protectedPath(guardPath); try verifyStatic(guardPath, identifier: "ai.nightr.installguard")
     for relative in ["Contents/Library/LaunchDaemons/ai.nightr.powerhelper.plist", "Contents/Library/LaunchAgents/ai.nightr.agent.plist", "Contents/Resources/libexec/nightr_install.py", "Contents/Resources/runtime/bin/python3"] {
-        try protectedPath(appPath + "/" + relative, stop: "/Applications")
+        try protectedPath(path + "/" + relative, stop: boundary)
     }
     if receipt {
         let data = try run("/usr/sbin/pkgutil", ["--pkg-info-plist", "ai.nightr.package"])
@@ -252,10 +268,34 @@ func completeGuardOperation() throws -> Bool {
     var invocation: String? = nil
     if scripted { try require(args.count == 3 && args[2] == "/"); invocation = try installerInvocation() }
     else { try require(try executablePath(getpid()) == guardPath); try protectedPath(guardPath) }
+    let removal = ["uninstall-check", "uninstall-check-inactive-helper", "uninstall-check-services", "uninstall"].contains(operation)
+    let store = try RootStore(createIfMissing: !removal)
+    if operation == "uninstall-check-inactive-helper" {
+        try require(args.count == 1)
+        try checkInactiveHelper(store)
+        return false
+    }
+    let update = try store.lockFile("update.lock", createIfMissing: !removal); defer { close(update) }
+    if operation == "uninstall-check" {
+        try require(args.count == 1)
+        try uninstallCheck(store, update: update)
+        return false
+    }
+    let controller = try store.lockFile("controller.lock", createIfMissing: !removal); defer { close(controller) }
+    if operation == "uninstall-check-services" {
+        try require(args.count == 4)
+        try checkUninstallServices(store, update: update, controller: controller, confirmation: Array(args.dropFirst()))
+        return false
+    }
+    if operation == "uninstall" {
+        try require(args.count == 1 || args.count == 4)
+        try uninstall(store, update: update, controller: controller, confirmation: Array(args.dropFirst()))
+        return false
+    }
+    try requireNoUninstall(store)
+    let idle = try lockIdleServiceAuthorization(store)
+    defer { if let idle { close(idle) } }
     let currentBoot = try bootIdentifier()
-    let store = try RootStore()
-    let update = try store.lockFile("update.lock"); defer { close(update) }
-    let controller = try store.lockFile("controller.lock"); defer { close(controller) }
     let owner = try lockOwner(update)
     let request = try owner.map(privateRequest)
     let existing = try store.load()
@@ -273,6 +313,7 @@ func completeGuardOperation() throws -> Bool {
         else if FileManager.default.fileExists(atPath: appPath) { original = try installedVersion(receipt: true) }
         else { original = nil }
         let marker = try InstallPolicy.begin(existing: existing, owner: owner, request: request, packagePath: package, version: BuildPolicy.version, teamID: BuildPolicy.teamID, originalVersion: original, controllerExclusive: exclusive, bootID: currentBoot, invocation: invocation ?? "")
+        try discardCompletedRemovalForInstall(store)
         try store.save(marker, replacing: existing?.generation)
         // Publish the fail-closed marker before the final checks. If the parent
         // died in the earlier gap, a controller might already have started.

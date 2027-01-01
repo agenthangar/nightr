@@ -22,6 +22,10 @@ on:
         description: 'Exercise update staging from the signed desktop package'
         default: false
         type: boolean
+      verify_handoff:
+        description: 'After desktop staging, verify the signed controller, Stop and visible app on this disposable Mac'
+        default: false
+        type: boolean
 permissions:
   contents: read
   actions: read
@@ -71,9 +75,11 @@ jobs:
       - name: Accept the real managed version upgrade
         env:
           DESKTOP: ${{ inputs.desktop }}
+          VERIFY_HANDOFF: ${{ inputs.verify_handoff }}
         run: |
           desktop=()
           if [[ "$DESKTOP" == true ]]; then desktop+=(--desktop); fi
+          if [[ "$VERIFY_HANDOFF" == true ]]; then desktop+=(--verify-handoff); fi
           python3 scripts/check_upgrade.py --disposable-github-runner --team-id "$NIGHTR_TEAM_ID" --baseline-version "$BASELINE_VERSION" --final-version "$FINAL_VERSION" --baseline-manifest candidates/baseline/nightr-release.json --baseline-dmg "candidates/baseline/Nightr-$BASELINE_VERSION-universal.dmg" --final-manifest candidates/final/nightr-release.json --final-dmg "candidates/final/Nightr-$FINAL_VERSION-universal.dmg" --report dist/upgrade-acceptance.json "${desktop[@]}"
       - name: Retain reports only
         if: always()

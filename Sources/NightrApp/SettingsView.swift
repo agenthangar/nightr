@@ -16,7 +16,7 @@ struct SettingsHost: View {
         self.close = close
     }
     var body: some View {
-        SettingsView(section: $model.presentation.section, status: model.status, store: model.store,
+        SettingsView(section: $model.presentation.section, feedback: model.feedback, store: model.store,
                      updates: updater.presentation, automaticUpdates: updater.automatic,
                      saveAutomaticUpdates: updater.saveAutomatic, checkForUpdates: updater.check, installUpdate: updater.install,
                      setForceMode: { model.command($0 ? .beginForce : .endForce) }, apply: { try await model.applySettingsForSave($0) }, close: close)
@@ -24,11 +24,13 @@ struct SettingsHost: View {
 }
 
 struct SettingsView: View {
+    private static let pendingLoginNotice = "Settings saved; login removal incomplete."
     @Binding var section: NightrSettingsSection
-    let status: ControllerStatus?
+    let feedback: GUIControllerFeedback
+    private var status: ControllerStatus? { feedback.status }
     let store: SettingsStore?
     let initialDraft: NightrCore.Settings?
-    let apply: (NightrCore.Settings) async throws -> Void
+    let apply: (SettingsStore.Commit) async throws -> Void
     let close: () -> Void
     let setForceMode: (Bool) -> Void
     let updates: DesktopUpdatePresentation
@@ -48,7 +50,6 @@ struct SettingsView: View {
     let readHotspotMode: () -> HotspotJoinMode
     @State private var hotspotMode = HotspotJoinMode.unknown
     @State private var saving = false
-    @State private var pendingLoginRemoval = false
     @State private var savedApprovalNotice = false
     @State private var notificationStatus: UNAuthorizationStatus?
     @State private var automaticUpdatesDraft: Bool
@@ -58,20 +59,24 @@ struct SettingsView: View {
     @Environment(\.controlActiveState) private var activeState
     @StateObject private var numbers = NumericDrafts()
     @FocusState private var saveFocused: Bool
-    init(section: Binding<NightrSettingsSection>, status: ControllerStatus?, store: SettingsStore? = nil,
-         initialDraft: NightrCore.Settings? = nil, notificationStatus: UNAuthorizationStatus? = nil,
+    init(section: Binding<NightrSettingsSection>, feedback: GUIControllerFeedback, store: SettingsStore? = nil,
+         initialDraft: NightrCore.Settings? = nil, initialLoginRemovalPending: Bool = false,
+         notificationStatus: UNAuthorizationStatus? = nil,
          updates: DesktopUpdatePresentation = .sample, automaticUpdates: Bool = true,
          saveAutomaticUpdates: @escaping (Bool) -> Void = { _ in },
          checkForUpdates: @escaping () -> Void = {}, installUpdate: @escaping () -> Void = {},
-         readHotspotMode: @escaping () -> HotspotJoinMode = HotspotJoinMode.current, setForceMode: @escaping (Bool) -> Void = { _ in }, apply: @escaping (NightrCore.Settings) async throws -> Void = { _ in }, close: @escaping () -> Void = {}) {
+         readHotspotMode: @escaping () -> HotspotJoinMode = HotspotJoinMode.current, setForceMode: @escaping (Bool) -> Void = { _ in }, apply: @escaping (SettingsStore.Commit) async throws -> Void = { _ in }, close: @escaping () -> Void = {}) {
         self.readHotspotMode = readHotspotMode; self.setForceMode = setForceMode
-        _section = section; self.status = status; self.store = store; self.initialDraft = initialDraft
+        _section = section; self.feedback = feedback; self.store = store; self.initialDraft = initialDraft
         self.apply = apply; self.close = close
         self.updates = updates; self.automaticUpdates = automaticUpdates; self.saveAutomaticUpdates = saveAutomaticUpdates
         self.checkForUpdates = checkForUpdates; self.installUpdate = installUpdate
         _notificationStatus = State(initialValue: notificationStatus)
         _automaticUpdatesDraft = State(initialValue: automaticUpdates)
-        if let initialDraft { _draft = State(initialValue: initialDraft); _original = State(initialValue: initialDraft); _loaded = State(initialValue: true) }
+        if let initialDraft {
+            _draft = State(initialValue: initialDraft); _original = State(initialValue: initialDraft); _loaded = State(initialValue: true)
+            if initialLoginRemovalPending { _error = State(initialValue: Self.pendingLoginNotice) }
+        }
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -82,7 +87,7 @@ struct SettingsView: View {
                 CompactSettingsForm(draft: $draft, section: section,
                                     notifications: Binding(get: { notificationsAllowed }, set: { _ in manageNotifications() }),
                                     notificationsReady: notificationStatus != nil, condition: condition,
-                                    internet: internet, mode: hotspotMode, forceMode: status?.forceMode == true, setForceMode: setForceMode, outage: outage,
+                                    internet: internet, mode: hotspotMode, feedback: feedback, setForceMode: setForceMode, outage: outage,
                                     repair: needsCredential ? repairAccess : nil, updates: updates,
                                     automaticUpdates: $automaticUpdatesDraft, updateAction: updateAction) {
                     Button(draft.hotspotSSID.isEmpty ? "Choose network…" : draft.hotspotSSID) { chooser = true }
@@ -194,7 +199,11 @@ struct SettingsView: View {
         guard !loaded else { return }
         do {
             if let initialDraft { draft = initialDraft }
-            else if let store { expected = try? Data(contentsOf: store.url); draft = try store.load() }
+            else if let store {
+                let snapshot = try store.loadForEditing()
+                draft = snapshot.settings; expected = snapshot.bytes
+                if snapshot.pendingLoginRemoval != nil { error = Self.pendingLoginNotice }
+            }
             original = draft; loaded = true
         } catch { self.error = error.localizedDescription }
     }
@@ -202,54 +211,61 @@ struct SettingsView: View {
         guard let store, !saving else { return false }
         saving = true
         defer { saving = false }
-        var registration: DesktopRegistrationReceipt?
-        var committed = false
+        var committed: SettingsStore.Commit?
+        var loginRemovalFinished = false
+        func commitDraft() throws -> SettingsStore.Commit {
+            var saved: SettingsStore.Commit?
+            try CredentialTransaction(store: KeychainCredentials()).commit(edit: credential) {
+                if let networkSecurity {
+                    try NetworkSecurityStore().replacing(ssid: draft.hotspotSSID, security: networkSecurity) {
+                        saved = try store.commit(draft, expected: expected)
+                    }
+                } else { saved = try store.commit(draft, expected: expected) }
+            }
+            guard let saved else { throw CocoaError(.fileWriteUnknown) }
+            return saved
+        }
         do {
             guard numbers.invalid.isEmpty else { throw SettingsError.invalid("Correct the highlighted integer fields before saving.") }
             try draft.validate()
             try draft.validateProtectionSelection(edited: conditionsEdited)
             let enabling = draft.launchAtLogin && !original.launchAtLogin
-            let disabling = !draft.launchAtLogin && (original.launchAtLogin || pendingLoginRemoval)
-            if enabling {
-                do { registration = try DesktopSetup.login(enabled: true) }
-                catch {
-                    throw DesktopServiceError(error.localizedDescription + " Your preferences remain pending. Resolve the login setting, then retry Save.")
+            let snapshot = try store.loadForEditing()
+            let saved: SettingsStore.Commit
+            let approvalPending: Bool
+            if let pending = snapshot.pendingLoginRemoval, draft == original, networkSecurity == nil, case .unchanged = credential {
+                // Deliver the desktop receipt without rewriting newer defaults.
+                saved = pending
+                draft = snapshot.settings; expected = snapshot.bytes
+                approvalPending = false
+            } else {
+                if enabling {
+                    let registration = try DesktopSetup.enableLoginAndSave(
+                        failureGuidance: " Your preferences remain pending. Resolve the login setting, then retry Save."
+                    ) { try commitDraft() }
+                    saved = registration.saved
+                    approvalPending = registration.approvalPending
+                } else {
+                    saved = try commitDraft()
+                    approvalPending = false
                 }
+                expected = saved.bytes
             }
-            var committedBytes: Data?
-            do {
-                try CredentialTransaction(store: KeychainCredentials()).commit(edit: credential) {
-                    if let networkSecurity {
-                        try NetworkSecurityStore().replacing(ssid: draft.hotspotSSID, security: networkSecurity) {
-                            committedBytes = try store.save(draft, expected: expected)
-                        }
-                    } else { committedBytes = try store.save(draft, expected: expected) }
-                }
-            } catch {
-                let originalError = error
-                if let registration {
-                    do { try registration.rollback() }
-                    catch { throw DesktopServiceError(originalError.localizedDescription + " " + error.localizedDescription) }
-                }
-                throw originalError
-            }
-            committed = true
-            pendingLoginRemoval = disabling
+            committed = saved
             credential = .unchanged; networkSecurity = nil
-            original = draft; expected = committedBytes
-            try await apply(draft)
-            if pendingLoginRemoval {
-                _ = try DesktopSetup.login(enabled: false)
-                pendingLoginRemoval = false
-            }
+            original = draft
+            try await DesktopSetup.finishSettingsDelivery(saved, in: store, apply: apply) { loginRemovalFinished = true }
             saveAutomaticUpdates(automaticUpdatesDraft)
             error = nil
-            if registration?.pending.isEmpty == false { savedApprovalNotice = true; return false }
+            if approvalPending, (try? store.loadForEditing().settings.launchAtLogin) == true {
+                savedApprovalNotice = true
+                return false
+            }
             if dismiss { close() }
             return true
         } catch {
-            if committed || pendingLoginRemoval {
-                self.error = "Settings saved; " + (pendingLoginRemoval ? "login removal incomplete. " : "controller update incomplete. ") + error.localizedDescription
+            if !loginRemovalFinished, let committed {
+                self.error = "Settings saved; " + (committed.loginRemovalPending ? "login removal incomplete. " : "controller update incomplete. ") + error.localizedDescription
             } else { self.error = error.localizedDescription }
             saveFocused = true
             return false

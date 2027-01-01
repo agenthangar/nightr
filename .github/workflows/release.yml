@@ -117,6 +117,8 @@ jobs:
           python3 -m pytest --cov --cov-fail-under=97 --junitxml=python-results.xml
           swift test 2>&1 | tee swift-results.log
           python3 scripts/check_desktop_tests.py python-results.xml swift-results.log
+          MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -typecheck scripts/observe_handoff.swift
+          python3 scripts/check_terminal.py --binary .build/debug/nightr-native
       - name: Build, sign, notarize, staple and verify release
         env:
           VERSION: ${{ inputs.version }}

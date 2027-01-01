@@ -134,9 +134,11 @@ def candidate_report(path, version, sha, run_id):
     report = json.loads(path.read_text())
     expected = {'schemaVersion': 1, 'status': 'passed_limited_acceptance', 'version': version,
                 'commit': sha, 'runID': str(run_id), 'freshInstall': 'passed', 'samePackageReinstall': 'passed',
-                'artifactVerification': 'passed'}
+                'artifactVerification': 'passed', 'locationSigning': 'passed', 'setupCheckWithoutHelper': 'passed',
+                'guardedUninstall': 'passed', 'installAfterRemoval': 'passed',
+                'retainedPreferences': 'passed', 'retainedMachineLocks': 'passed', 'retainedStop': 'passed'}
     if not isinstance(report, dict) or any(report.get(key) != value for key, value in expected.items()):
-        raise RuntimeError('Candidate report does not prove this exact run/source/version passed fresh and reinstall checks')
+        raise RuntimeError('Candidate report does not prove this exact run/source/version passed signing, install, setup, removal and reinstall checks')
     return {key: report[key] for key in expected}
 
 

@@ -5,6 +5,25 @@ import NightrCore
 
 @main struct NightrApp {
     @MainActor static func main() {
+        if let refresh = DesktopServiceRefreshInvocation(arguments: CommandLine.arguments) {
+            guard refresh == .refresh else { exit(1) }
+            Task {
+                do { try await ServiceRefresh.run(includeLogin: true); exit(0) }
+                catch {
+                    FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+                    exit(1)
+                }
+            }
+            RunLoop.main.run()
+            exit(1)
+        }
+        if let removal = DesktopServiceRemovalInvocation(arguments: CommandLine.arguments) {
+            guard removal == .remove else {
+                FileHandle.standardError.write(Data("Invalid Nightr service removal invocation.\n".utf8))
+                exit(1)
+            }
+            ServiceRemoval.runCommand()
+        }
         #if DEBUG
         if let index = CommandLine.arguments.firstIndex(of: "--render-presentations"), CommandLine.arguments.count > index + 1 {
             do { try NativePresentationRenderer.run(output: URL(fileURLWithPath: CommandLine.arguments[index + 1])); exit(0) }
@@ -12,10 +31,7 @@ import NightrCore
         }
         #endif
         if let setup = DesktopSetupInvocation(arguments: CommandLine.arguments) {
-            switch setup {
-            case .desktop: DesktopSetup.runDesktopCommand()
-            case .helperOnly: DesktopSetup.runHelperCommand()
-            }
+            DesktopSetup.runCommand(setup)
         }
 
         let app = NSApplication.shared
