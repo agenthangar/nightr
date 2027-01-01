@@ -1003,7 +1003,11 @@ final class ControllerIntegrationTests: XCTestCase {
         defer { close(listener) }
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #if canImport(Darwin)
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #else
+                Glibc.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #endif
             }
         }
         guard bound == 0, chmod(endpoint, 0o600) == 0, listen(listener, 1) == 0 else {
